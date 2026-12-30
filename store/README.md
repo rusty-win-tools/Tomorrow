@@ -5,6 +5,17 @@ the portable x64 and ARM64 executables, the two ZIPs and `SHA256SUMS.txt`.
 The **CI (all checks)** job also builds a disposable MSIX bundle with a test
 identity. That bundle is never uploaded or submitted.
 
+## Optional startup
+
+Use release `v1.1.1` or later for Store packaging. The desktop startup task
+`TomorrowStartup` is disabled on a fresh install. In a disposable Windows
+profile, open **Settings > Start at sign-in** and cancel **Enable**. Confirm
+it stays off in **Windows Settings > Apps > Startup**. To exercise opt-in,
+confirm **Enable**, check the Windows entry, then disable it in Windows and
+choose **Recheck** in Tomorrow. The app must not override that choice or a
+policy. Restore the original setting in Windows. This is a packaged startup
+task, not a registry command or a background service.
+
 ## First submission
 
 1. Sign in to [Partner Center](https://partner.microsoft.com/dashboard),
@@ -23,9 +34,9 @@ identity. That bundle is never uploaded or submitted.
    | `STORE_PRODUCT_ID` | 12-character Store ID; enables packaging on new GitHub releases |
 
 3. Open **Actions > Microsoft Store > Run workflow** on `main`. Enter the
-   published release tag, for example `v1.0.0`. Leave both boxes unchecked.
+   published release tag, for example `v1.1.1`. Leave both boxes unchecked.
    The workflow checks both ZIP hashes, executable architectures
-   and versions, then builds one bundle. `v1.0.0` becomes MSIX `1.0.0.0`;
+   and versions, then builds one bundle. `v1.1.1` becomes MSIX `1.1.1.0`;
    the fourth component is reserved for the Store.
 4. Download the **store-bundle** artifact and extract the `.msixbundle`.
    Review the package on test devices and run the Windows App Certification

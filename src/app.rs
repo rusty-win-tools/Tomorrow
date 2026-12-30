@@ -3,6 +3,7 @@ mod editor;
 use crate::{
     project::Task,
     reminders::{Action, Change, Discovery, Kind, Reminder, State, Trigger},
+    startup::{self, Mode, Status},
     worker::{Command, Event, Snapshot, Worker},
 };
 use chrono::{DateTime, Local, Utc};
@@ -14,7 +15,7 @@ enum Confirm {
     Delete(u64),
     Verify(u64, String),
     OpenSource(u64, Task, String),
-    Startup(bool),
+    Startup(Mode, bool),
     Replace(Draft),
     Discard,
 }
@@ -236,7 +237,7 @@ impl Tomorrow {
             confirm: None,
             fatal: None,
             error: None,
-            at_sign_in: std::env::args_os().any(|a| a == "--startup"),
+            at_sign_in: startup::at_sign_in(),
         }
     }
 
@@ -615,13 +616,39 @@ impl Tomorrow {
         ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
             p::panel(ui, t, |ui| {
                 ui.label(p::section("Start at sign-in"));
-                ui.label("Start minimized for your Windows account. Keep this executable in its current location.");
                 match &view.startup {
-                    Ok(enabled) => {
+                    Ok(status) => {
+                        if matches!(status, Status::Editable(Mode::Portable, _)) {
+                            ui.label("Start minimized for your Windows account. Keep this executable in its current location.");
+                        } else {
+                            ui.label("Windows manages startup for your account. After a change in Windows, select Recheck.");
+                            if ui.link("Open Windows Startup settings").clicked()
+                                && let Err(error) = startup::open_settings()
+                            {
+                                self.error = Some(error.to_string());
+                            }
+                        }
                         ui.horizontal(|ui| {
-                            p::badge(ui, t, if *enabled { "Registered" } else { "Off" });
-                            if ui.button(if *enabled { "Turn off…" } else { "Enable…" }).clicked() {
-                                self.confirm = Some(Confirm::Startup(!enabled));
+                            match *status {
+                                Status::Editable(mode, enabled) => {
+                                    let label = match (mode, enabled) {
+                                        (_, false) => "Off",
+                                        (Mode::Portable, true) => "Registered",
+                                        (Mode::Packaged, true) => "On",
+                                    };
+                                    p::badge(ui, t, label);
+                                    if ui.button(if enabled { "Turn off…" } else { "Enable…" }).clicked() {
+                                        self.confirm = Some(Confirm::Startup(mode, !enabled));
+                                    }
+                                }
+                                Status::DisabledByUser => {
+                                    p::badge(ui, t, "Off");
+                                    ui.label("Only you can turn this back on in Windows Startup settings.");
+                                }
+                                Status::ByPolicy(on) => {
+                                    p::badge(ui, t, if on { "On by policy" } else { "Off by policy" });
+                                    ui.label("Your Windows policy controls this setting.");
+                                }
                             }
                         });
                     }
@@ -665,12 +692,22 @@ impl Tomorrow {
                 "Tomorrow rechecks the task and opens the file without editing it. Use the line number below to find the task.",
                 "Open note",
             ),
-            Confirm::Startup(true) => (
+            Confirm::Startup(Mode::Packaged, true) => (
+                "Start Tomorrow at sign-in?",
+                "Allow Windows to start Tomorrow when you sign in. You can turn this off here or in Windows Settings > Apps > Startup.",
+                "Enable",
+            ),
+            Confirm::Startup(Mode::Packaged, false) => (
+                "Stop starting at sign-in?",
+                "Turn off Tomorrow's Windows startup task for your account. Your reminders won't change.",
+                "Turn off",
+            ),
+            Confirm::Startup(Mode::Portable, true) => (
                 "Start Tomorrow at sign-in?",
                 "Add a Rusty Tomorrow entry to the Run key for your Windows account. It starts minimized.",
                 "Enable",
             ),
-            Confirm::Startup(false) => (
+            Confirm::Startup(Mode::Portable, false) => (
                 "Stop starting at sign-in?",
                 "Remove this copy of Tomorrow's startup entry from your Windows account.",
                 "Turn off",
@@ -723,8 +760,8 @@ impl Tomorrow {
                         Command::Apply(Change::Apply(id, Action::Delete)),
                     );
                 }
-                Confirm::Startup(enabled) => {
-                    self.submit(Pending::Startup, Command::Startup(enabled))
+                Confirm::Startup(mode, enabled) => {
+                    self.submit(Pending::Startup, Command::Startup(mode, enabled))
                 }
                 Confirm::Replace(draft) => {
                     self.draft = draft;

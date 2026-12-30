@@ -9,6 +9,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
+if ([version]$Version -lt [version]'1.1.1') {
+    throw 'Use Tomorrow 1.1.1 or newer for packaged startup support.'
+}
 $packageVersion = "$Version.0"
 $minVersion = '10.0.17763.0'
 if ($ValidateOnly) {
@@ -70,8 +73,10 @@ function Write-Manifest($layout, $arch) {
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-         IgnorableNamespaces="uap rescap">
+         IgnorableNamespaces="uap uap5 uap10 rescap">
   <Identity Name="$packageName" Publisher="$subject" Version="$packageVersion" ProcessorArchitecture="$arch"/>
   <Properties>
     <DisplayName>$name</DisplayName>
@@ -86,11 +91,40 @@ function Write-Manifest($layout, $arch) {
     <Application Id="App" Executable="$App.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements DisplayName="$name" Description="$name" BackgroundColor="transparent"
           Square44x44Logo="Assets\Square44x44Logo.png" Square150x150Logo="Assets\Square150x150Logo.png"/>
+      <Extensions>
+        <uap5:Extension Category="windows.startupTask" Executable="$App.exe"
+                        EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--startup">
+          <uap5:StartupTask TaskId="TomorrowStartup" Enabled="false" DisplayName="$name"/>
+        </uap5:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
 </Package>
 "@ | Set-Content -LiteralPath (Join-Path $layout 'AppxManifest.xml') -Encoding utf8
+}
+
+function Test-StartupTask($path) {
+    $zip = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $reader = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open())
+        try { $xml = [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+    } finally { $zip.Dispose() }
+    $extensions = @($xml.Package.Applications.Application.Extensions.Extension |
+        Where-Object Category -ceq 'windows.startupTask')
+    $uap5 = 'http://schemas.microsoft.com/appx/manifest/uap/windows10/5'
+    $uap10 = 'http://schemas.microsoft.com/appx/manifest/uap/windows10/10'
+    if ($extensions.Count -ne 1 -or $extensions[0].NamespaceURI -cne $uap5 -or
+        $extensions[0].Executable -cne "$App.exe" -or $extensions[0].EntryPoint -cne 'Windows.FullTrustApplication' -or
+        $extensions[0].GetAttribute('Parameters', $uap10) -cne '--startup') {
+        throw "Invalid packaged startup extension in $path."
+    }
+    $tasks = @($extensions[0].StartupTask)
+    if ($tasks.Count -ne 1 -or $tasks[0].NamespaceURI -cne $uap5 -or
+        $tasks[0].TaskId -cne 'TomorrowStartup' -or $tasks[0].Enabled -cne 'false' -or
+        $tasks[0].DisplayName -cne $displayName) {
+        throw "Expected one disabled Tomorrow startup task in $path."
+    }
 }
 
 function Test-Bundle($path, $packages) {
@@ -112,6 +146,7 @@ function Test-Bundle($path, $packages) {
                 if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
                     throw "Bundled $arch package differs from the validated input."
                 }
+                Test-StartupTask $source
             } finally { $stream.Dispose() }
         }
     } finally { $zip.Dispose() }

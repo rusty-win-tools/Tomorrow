@@ -48,11 +48,14 @@ Only armed ordinary rules, unpaused reviews and the currently inspected source a
 
 ## Startup and privacy
 
-**Settings → Start at sign-in** is optional. Confirmation adds a quoted `--startup` command for this executable under the current user's `Software\Microsoft\Windows\CurrentVersion\Run` key as `Rusty Tomorrow`. It starts minimized unless alerts are waiting. Turn it off before moving or deleting the executable. Tomorrow refuses to replace or remove another command with the same name. Windows policy or Startup Apps settings can prevent launch.
+**Settings → Start at sign-in** is off by default. Choose **Enable** and confirm to opt in. At sign-in, Tomorrow minimizes when it recognizes a startup launch unless alerts are waiting. Closing it still stops monitoring.
+
+- **Microsoft Store (MSIX):** Tomorrow uses the Windows startup task for this package, not the Run registry key. Turn it off in Tomorrow or use **Windows Settings → Apps → Startup**. If you turn it off in Windows or Task Manager, only you can re-enable it there. Select **Recheck** in Tomorrow after changing it in Windows. A policy-controlled setting is read-only.
+- **Portable:** Confirmation adds a quoted `--startup` command for this executable under your `Software\Microsoft\Windows\CurrentVersion\Run` key as `Rusty Tomorrow`. Turn it off before moving or deleting the executable. Tomorrow refuses to replace or remove another command with the same name. Windows policy or Startup Apps settings can prevent launch.
 
 Plaintext data stays under `%LOCALAPPDATA%\Tomorrow`. Ordinary rules keep the original `reminders.json` format. Backup and Markdown rules, selected identities, verification dates and alert states use `reviews.json`; older builds ignore this separate file, so switching back does not erase these reviews. Create a new reminder to switch between ordinary rules and reviews. Writes are staged locally. Malformed data or a detected external change blocks replacement; check the files and restart.
 
-Tomorrow keeps unselected live lists, discovered note locations and task previews only in memory. If you choose to copy a location or open a note, Windows clipboard history or Notepad may retain it according to your settings. Markdown discovery is opt-in and local. Tomorrow does not send the data to a cloud service or use telemetry, accounts, scheduled tasks or a background service.
+Tomorrow keeps unselected live lists, discovered note locations and task previews only in memory. If you choose to copy a location or open a note, Windows clipboard history or Notepad may retain it according to your settings. Markdown discovery is opt-in and local. Tomorrow does not send the data to a cloud service or use telemetry, accounts, Windows Task Scheduler or a background service.
 
 ## Build
 

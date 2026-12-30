@@ -21,7 +21,7 @@ use std::{
 
 pub enum Command {
     Apply(Change),
-    Startup(bool),
+    Startup(startup::Mode, bool),
     Inspect(Option<Kind>),
     Refresh,
     Sample(Kind, Result<Vec<Choice>, String>),
@@ -41,7 +41,7 @@ pub struct Snapshot {
     pub book: Book,
     pub live: Live,
     pub checked: BTreeMap<Kind, i64>,
-    pub startup: Result<bool, String>,
+    pub startup: Result<startup::Status, String>,
     pub unsaved: Option<String>,
 }
 
@@ -277,8 +277,8 @@ fn run(
                 }
                 output.post(Event::Changed(result.map_err(|e| format!("{e:#}"))));
             }
-            Ok(Command::Startup(enabled)) => {
-                let result = startup::set(enabled);
+            Ok(Command::Startup(mode, enabled)) => {
+                let result = startup::set(mode, enabled);
                 view.startup = startup_status();
                 output.post(Event::Changed(result.map_err(|e| format!("{e:#}"))));
             }
