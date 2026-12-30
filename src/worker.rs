@@ -1,14 +1,18 @@
 use crate::{
-    reminders::{Book, Change, Choice, Kind, Live, State, Store},
+    project::{self, Report, Task},
+    reminders::{
+        Book, Change, Choice, Discovery, Kind, Live, Scan, ScanEffect, State, Store, Trigger,
+    },
     startup, windows_state,
 };
+use anyhow::{Context, ensure};
 use chrono::Utc;
 use pulse_ui::{Latest, egui};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -21,6 +25,8 @@ pub enum Command {
     Inspect(Option<Kind>),
     Refresh,
     Sample(Kind, Result<Vec<Choice>, String>),
+    Scanned(Arc<Scan>, Result<Report, String>),
+    OpenSource(u64, Task),
     Stop,
 }
 
@@ -87,20 +93,31 @@ impl Worker {
                 Ok(data) => data,
                 Err(e) => {
                     output.post(Event::Fatal(format!(
-                        "Cannot read reminders.json: {e:#}. Nothing was overwritten. Check the data file and restart."
+                        "{e:#}. Nothing was overwritten. Check the data file and restart."
                     )));
                     return;
                 }
             };
             thread::scope(|scope| {
                 let mut sensors = BTreeMap::new();
-                for kind in Kind::ALL {
+                for kind in Kind::ALL.into_iter().filter(|kind| *kind == kind.source()) {
                     let (enable, control) = mpsc::channel();
                     sensors.insert(kind, enable);
                     let events = sender.clone();
                     scope.spawn(move || monitor(kind, control, events));
                 }
-                run(store, book, sensors, inbox, output);
+                let (scans, jobs) = mpsc::channel::<Weak<Scan>>();
+                scope.spawn(move || {
+                    for job in jobs {
+                        let Some(job) = job.upgrade() else { continue };
+                        let result =
+                            project::scan(Path::new(&job.path)).map_err(|e| format!("{e:#}"));
+                        if sender.send(Command::Scanned(job, result)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                run(store, book, sensors, scans, inbox, output);
             });
         });
         Self {
@@ -152,10 +169,23 @@ fn monitor(kind: Kind, control: Receiver<bool>, events: Sender<Command>) {
     }
 }
 
+fn open_source(book: &Book, id: u64, task: &Task) -> anyhow::Result<()> {
+    let rule = book.rules.get(&id).context("Reminder not found")?;
+    let Trigger::Project { path } = &rule.trigger else {
+        anyhow::bail!("Not a project reminder")
+    };
+    ensure!(
+        matches!(&rule.discovery, Discovery::Ready(report) if report.tasks.contains(task)),
+        "Task no longer available. Recheck the project."
+    );
+    project::open_source(Path::new(path), task)
+}
+
 fn run(
     mut store: Store,
     book: Book,
     sensors: BTreeMap<Kind, Sender<bool>>,
+    scans: Sender<Weak<Scan>>,
     inbox: Receiver<Command>,
     output: Output,
 ) {
@@ -169,22 +199,27 @@ fn run(
     };
     let mut inspecting = None;
     let mut active = BTreeSet::new();
+    let mut effect = ScanEffect::Quiet;
     loop {
         let now = Utc::now().timestamp();
-        let alert = view.book.observe(&view.live, now);
-        if alert {
+        let alert = view.book.observe(&view.live, now) || effect == ScanEffect::Alert;
+        for job in view.book.take_scans() {
+            let _ = scans.send(Arc::downgrade(&job));
+        }
+        if alert || effect == ScanEffect::Save {
             view.unsaved = store
                 .save(&view.book)
                 .err()
                 .map(|e| format!("Alert not saved: {e:#}"));
         }
+        effect = ScanEffect::Quiet;
         let wanted: BTreeSet<_> = view
             .book
             .rules
             .values()
-            .filter(|v| v.state == State::Armed)
-            .map(|v| v.trigger.kind())
-            .chain(inspecting)
+            .filter(|v| v.watching())
+            .map(|v| v.trigger.kind().source())
+            .chain(inspecting.map(Kind::source))
             .collect();
         for &kind in active.symmetric_difference(&wanted) {
             let _ = sensors[&kind].send(wanted.contains(&kind));
@@ -217,6 +252,13 @@ fn run(
                 view.checked.insert(kind, Utc::now().timestamp());
             }
             Ok(Command::Sample(..)) => {}
+            Ok(Command::Scanned(job, report)) => {
+                effect = view.book.finish_scan(&job, report, &view.live);
+            }
+            Ok(Command::OpenSource(id, task)) => {
+                let result = open_source(&view.book, id, &task);
+                output.post(Event::Changed(result.map_err(|e| format!("{e:#}"))));
+            }
             Ok(Command::Inspect(kind)) => inspecting = kind,
             Ok(Command::Refresh) => {
                 for kind in &active {

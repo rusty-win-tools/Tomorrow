@@ -1,11 +1,15 @@
 use super::{Confirm, Pending, Tomorrow, time};
 use crate::{
-    reminders::{Change, Choice, Kind, Reminder, Trigger},
+    project,
+    reminders::{Change, Choice, DEFAULT_REVIEW_DAYS, Kind, Reminder, Trigger},
     worker::{Command, Snapshot},
 };
 use anyhow::ensure;
 use pulse_ui::{self as p, egui::*};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub(super) struct Draft {
     pub id: Option<u64>,
@@ -14,8 +18,18 @@ pub(super) struct Draft {
     pub changed: bool,
     selected: Option<Choice>,
     message: String,
+    review_days: u16,
+    scan_allowed: bool,
     query: String,
     picker: Option<Arc<p::Latest<Option<PathBuf>>>>,
+}
+
+fn suggestion(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Backup => "Check that the latest backup can be restored",
+        Kind::Project => "Review unfinished Markdown tasks",
+        _ => "",
+    }
 }
 
 impl Draft {
@@ -26,7 +40,9 @@ impl Draft {
             input: String::new(),
             changed: false,
             selected: None,
-            message: String::new(),
+            message: suggestion(kind).into(),
+            review_days: DEFAULT_REVIEW_DAYS,
+            scan_allowed: false,
             query: String::new(),
             picker: None,
         }
@@ -38,6 +54,11 @@ impl Draft {
             input: rule.trigger.input().into(),
             selected: rule.trigger.selection(),
             message: rule.message.clone(),
+            review_days: match rule.trigger {
+                Trigger::Backup { days, .. } => days,
+                _ => DEFAULT_REVIEW_DAYS,
+            },
+            scan_allowed: rule.trigger.kind() == Kind::Project,
             ..Self::new(rule.trigger.kind())
         }
     }
@@ -48,17 +69,62 @@ impl Draft {
             _ => choice.key.clone(),
         };
         self.selected = Some(choice);
+        self.scan_allowed = false;
         self.changed = true;
     }
 
     fn change(&self) -> anyhow::Result<Change> {
         ensure!(!self.message.trim().is_empty(), "Enter a reminder message");
-        let trigger = Trigger::from_input(self.kind, &self.input, self.selected.as_ref())?;
+        let mut trigger = Trigger::from_input(self.kind, &self.input, self.selected.as_ref())?;
+        ensure!(
+            self.kind != Kind::Project || self.scan_allowed,
+            "Allow read-only Markdown discovery for this folder before saving"
+        );
+        if let Trigger::Backup { days, .. } = &mut trigger {
+            *days = self.review_days;
+        }
         Ok(Change::Save {
             id: self.id,
             message: self.message.clone(),
             trigger,
         })
+    }
+
+    fn target(&mut self, ui: &mut Ui, hint: &str) {
+        if let Some(chosen) = self.picker.as_ref().and_then(|p| p.take()) {
+            self.picker = None;
+            if let Some(path) = chosen {
+                self.input = path.display().to_string();
+                self.selected = None;
+                self.scan_allowed = false;
+                self.changed = true;
+            }
+        }
+        ui.horizontal(|ui| {
+            let folder = self.kind.source() == Kind::Folder;
+            let width = ui.available_width() - if folder { 112. } else { 10. };
+            if ui
+                .add(
+                    TextEdit::singleline(&mut self.input)
+                        .hint_text(hint)
+                        .desired_width(width),
+                )
+                .changed()
+            {
+                self.selected = None;
+                self.scan_allowed = false;
+                self.changed = true;
+            }
+            if folder {
+                if self.picker.is_some() {
+                    ui.spinner();
+                } else if ui.button("Browse…").clicked() {
+                    let picker = p::Latest::new(ui.ctx());
+                    self.picker = Some(picker.clone());
+                    std::thread::spawn(move || picker.post(rfd::FileDialog::new().pick_folder()));
+                }
+            }
+        });
     }
 
     fn form(&mut self, ui: &mut Ui, t: p::Palette, view: &Snapshot) {
@@ -77,10 +143,17 @@ impl Draft {
                 self.changed = true;
             }
             ui.label(p::section("When"));
-            if source_selector(ui, &mut self.kind) {
+            let before = self.kind;
+            if source_selector(ui, &mut self.kind, self.id.is_some()) {
+                if self.message.trim().is_empty() || self.message == suggestion(before) {
+                    self.message = suggestion(self.kind).into();
+                }
                 self.changed = true;
                 self.selected = None;
-                self.input.clear();
+                if before.source() != self.kind.source() {
+                    self.input.clear();
+                }
+                self.scan_allowed = false;
                 self.query.clear();
                 self.picker = None;
             }
@@ -98,54 +171,57 @@ impl Draft {
                     "Network profile name",
                     "Choose a connected Windows profile to bind its ID. A typed name matches any profile with that exact name.",
                 ),
+                Kind::Backup => (
+                    "",
+                    "Choose a mounted USB or removable volume from Live now. Its volume ID, not its letter, identifies it. No backup files are inspected.",
+                ),
+                Kind::Project => (
+                    "Local project folder",
+                    "Open this exact folder again in Explorer to find unchecked tasks. Reads up to 128 Markdown files, including subfolders. Skips links, hidden and ignored entries.",
+                ),
             };
-            if let Some(chosen) = self.picker.as_ref().and_then(|p| p.take()) {
-                self.picker = None;
-                if let Some(path) = chosen {
-                    self.input = path.display().to_string();
-                    self.changed = true;
-                }
+            if self.kind == Kind::Backup {
+                ui.horizontal(|ui| {
+                    ui.label("Review every");
+                    self.changed |= ui
+                        .add(
+                            DragValue::new(&mut self.review_days)
+                                .range(1..=365)
+                                .suffix(" days"),
+                        )
+                        .changed();
+                });
+                ui.label(p::small(
+                    t,
+                    "Due on the first return, then measured from the last manual verification.",
+                ));
+            } else {
+                self.target(ui, hint);
             }
-            ui.horizontal(|ui| {
-                let width =
-                    ui.available_width() - if self.kind == Kind::Folder { 112. } else { 10. };
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut self.input)
-                            .hint_text(hint)
-                            .desired_width(width),
-                    )
-                    .changed()
-                {
-                    self.selected = None;
-                    self.changed = true;
-                }
-                if self.kind == Kind::Folder {
-                    if self.picker.is_some() {
-                        ui.spinner();
-                    } else if ui.button("Browse…").clicked() {
-                        let picker = p::Latest::new(ui.ctx());
-                        self.picker = Some(picker.clone());
-                        std::thread::spawn(move || {
-                            picker.post(rfd::FileDialog::new().pick_folder())
-                        });
-                    }
-                }
-            });
             if let Some(choice) = &self.selected {
                 let text = match self.kind {
                     Kind::Device => choice.name.clone(),
                     Kind::Network => format!("Profile ID  ·  {}", choice.key),
-                    Kind::Folder => choice.key.clone(),
+                    Kind::Folder | Kind::Project => choice.key.clone(),
+                    Kind::Backup => format!("{}  ·  {}", choice.name, choice.key),
                 };
                 ui.add(Label::new(RichText::new(&text).color(t.accent)).truncate())
                     .on_hover_text(text);
             }
             ui.label(p::small(t, help));
+            if self.kind == Kind::Project {
+                self.changed |= ui
+                    .checkbox(
+                        &mut self.scan_allowed,
+                        "Allow read-only Markdown scans in this folder",
+                    )
+                    .changed();
+                ui.label(p::small(t, "Task text appears in Alerts, never in saved reminder data. Notes are not edited."));
+            }
             if let Ok(trigger) = Trigger::from_input(self.kind, &self.input, self.selected.as_ref())
             {
                 let status = match trigger.present(&view.live) {
-                    Some(true) => "Present now. The next return will trigger.",
+                    Some(true) => "Present now. Waiting for the next return.",
                     Some(false) => "Not present. Waiting for an arrival.",
                     None => "Waiting for a reliable Windows reading.",
                 };
@@ -165,11 +241,14 @@ impl Draft {
     }
 }
 
-pub(super) fn source_selector(ui: &mut Ui, kind: &mut Kind) -> bool {
+pub(super) fn source_selector(ui: &mut Ui, kind: &mut Kind, editing: bool) -> bool {
     let before = *kind;
     ui.horizontal_wrapped(|ui| {
         for choice in Kind::ALL {
-            ui.selectable_value(kind, choice, choice.title());
+            if !editing || choice.review() == before.review() {
+                ui.selectable_value(kind, choice, choice.title())
+                    .on_hover_text(choice.condition());
+            }
         }
     });
     before != *kind
@@ -183,7 +262,7 @@ pub(super) fn live_choices(
     view: &Snapshot,
     height: f32,
 ) -> Option<Choice> {
-    let choices = match view.live.get(&kind) {
+    let choices = match view.live.get(&kind.source()) {
         Some(Ok(choices)) => choices,
         Some(Err(_)) => {
             ui.label(p::small(
@@ -200,6 +279,10 @@ pub(super) fn live_choices(
             return None;
         }
     };
+    let choices: Vec<_> = choices
+        .iter()
+        .filter(|choice| kind != Kind::Project || project::valid_root(Path::new(&choice.key)))
+        .collect();
     p::filter_bar(
         ui,
         t,
@@ -207,7 +290,7 @@ pub(super) fn live_choices(
         "Filter live targets",
         &choices.len().to_string(),
     );
-    if let Some(at) = view.checked.get(&kind) {
+    if let Some(at) = view.checked.get(&kind.source()) {
         ui.label(p::small(
             t,
             format!("Checked {}  ·  Select to use", time(*at)),
@@ -216,12 +299,17 @@ pub(super) fn live_choices(
     let mut filter = p::TextFilter::new(query);
     let visible: Vec<_> = choices
         .iter()
+        .copied()
         .filter(|c| filter.matches(&c.name) || filter.matches(&c.key))
         .collect();
     if visible.is_empty() {
         ui.label(p::small(
             t,
-            if choices.is_empty() {
+            if choices.is_empty() && kind == Kind::Backup {
+                "Connect a removable or USB disk with a drive letter. Windows must expose its volume ID."
+            } else if choices.is_empty() && kind == Kind::Project {
+                "Open a local project folder in File Explorer, or browse for it in Compose."
+            } else if choices.is_empty() {
                 "Nothing present right now."
             } else {
                 "No matching targets."
@@ -302,5 +390,25 @@ impl Tomorrow {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_consent_is_not_transferred_to_a_different_folder() {
+        let mut draft = Draft::new(Kind::Project);
+        let folder = |name: &str| Choice {
+            name: name.into(),
+            key: format!(r"C:\{name}"),
+        };
+        draft.choose(folder("old"));
+        assert!(draft.change().is_err());
+        draft.scan_allowed = true;
+        assert!(draft.change().is_ok());
+        draft.choose(folder("new"));
+        assert!(draft.change().is_err());
     }
 }

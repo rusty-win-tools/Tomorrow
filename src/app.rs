@@ -1,16 +1,19 @@
 mod editor;
 
 use crate::{
-    reminders::{Action, Change, Kind, Reminder, State},
+    project::Task,
+    reminders::{Action, Change, Discovery, Kind, Reminder, State, Trigger},
     worker::{Command, Event, Snapshot, Worker},
 };
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use editor::{Draft, live_choices, source_selector};
 use pulse_ui::{self as p, eframe, egui::*};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 enum Confirm {
     Delete(u64),
+    Verify(u64, String),
+    OpenSource(u64, Task, String),
     Startup(bool),
     Replace(Draft),
     Discard,
@@ -19,12 +22,15 @@ enum Confirm {
 enum Pending {
     Draft,
     Rule,
+    Verify,
+    Source,
     Startup,
 }
 
 enum Request {
     Edit(u64),
     Act(u64, Action),
+    OpenSource(u64, Task),
 }
 
 pub struct Tomorrow {
@@ -53,16 +59,41 @@ fn time(seconds: i64) -> String {
 }
 
 fn state(rule: &Reminder) -> String {
+    if rule.discovery.pending() {
+        return "Checking tasks…".into();
+    }
     match rule.state {
+        State::Armed if matches!(rule.discovery, Discovery::Failed(_)) => "Scan failed".into(),
+        State::Armed if rule.trigger.kind() == Kind::Backup && rule.due(Utc::now().timestamp()) => {
+            "Review due".into()
+        }
         State::Armed if rule.previous == Some(true) => "Waiting for return".into(),
         State::Armed => "Armed".into(),
         State::Alert => "Alert".into(),
+        State::Snoozed(until)
+            if rule.trigger.kind().review() && until <= Utc::now().timestamp() =>
+        {
+            "Snooze ended · Waiting for return".into()
+        }
         State::Snoozed(until) => format!("Snoozed until {}", time(until)),
         State::Dismissed => "Dismissed".into(),
     }
 }
 
-fn detail(rule: &Reminder) -> String {
+fn detail(rule: &Reminder, view: &Snapshot) -> String {
+    if let Trigger::Backup { name, volume, .. } = &rule.trigger {
+        let connection = rule.trigger.connected_drive(&view.live).map_or_else(
+            || {
+                if rule.trigger.present(&view.live) == Some(false) {
+                    format!("Disconnected  ·  Selected as {name}")
+                } else {
+                    format!("Selected as {name}")
+                }
+            },
+            |c| format!("Connected: {}", c.name),
+        );
+        return format!("{connection}  ·  Volume {volume}");
+    }
     format!(
         "{}  ·  {}",
         rule.trigger.kind().condition(),
@@ -70,7 +101,73 @@ fn detail(rule: &Reminder) -> String {
     )
 }
 
-fn actions(ui: &mut Ui, rule: &Reminder, id: u64, request: &mut Option<Request>) {
+fn review_summary(rule: &Reminder) -> Option<String> {
+    if let Trigger::Backup { days, .. } = rule.trigger {
+        let status = if rule.due(Utc::now().timestamp()) {
+            "Due since"
+        } else {
+            "Next due"
+        };
+        let interval = if days == 1 {
+            "Daily".into()
+        } else {
+            format!("Every {days} days")
+        };
+        return Some(match (rule.last_verified, rule.due_at()) {
+            (Some(last), Some(next)) => format!(
+                "Last verified {}  ·  {status} {}  ·  {interval}",
+                time(last),
+                time(next)
+            ),
+            _ => format!("Never verified  ·  First review due  ·  {interval}"),
+        });
+    }
+    match &rule.discovery {
+        Discovery::Queued(_) | Discovery::Scanning(_) => {
+            Some("Looking for unfinished Markdown tasks…".into())
+        }
+        Discovery::Failed(error) => Some(format!("Scan failed: {error}")),
+        Discovery::Ready(report) => {
+            let mut message = format!(
+                "{} unfinished  ·  {} notes read",
+                report.tasks.len(),
+                report.notes
+            );
+            if report.skipped > 0 {
+                message.push_str(&format!("  ·  {} skipped", report.skipped));
+            }
+            if report.limited {
+                message.push_str("  ·  Scan limit reached");
+            }
+            Some(message)
+        }
+        Discovery::Idle => None,
+    }
+}
+
+fn actions(ui: &mut Ui, view: &Snapshot, rule: &Reminder, id: u64, request: &mut Option<Request>) {
+    if rule.trigger.kind() == Kind::Backup
+        && rule.state != State::Dismissed
+        && ui
+            .add_enabled(
+                rule.trigger.connected_drive(&view.live).is_some(),
+                Button::new("Mark verified…"),
+            )
+            .on_disabled_hover_text("Connect the selected volume to record your verification")
+            .clicked()
+    {
+        *request = Some(Request::Act(id, Action::Verify));
+    }
+    if rule.can_recheck(&view.live)
+        && ui
+            .button("Recheck tasks")
+            .on_hover_text(
+                "Reload the notes. A complete scan finding no unfinished tasks clears the alert.",
+            )
+            .clicked()
+    {
+        *request = Some(Request::Act(id, Action::Recheck));
+    }
     if rule.state == State::Alert {
         for (label, minutes) in [("Snooze 10m", 10), ("Snooze 1h", 60)] {
             if ui.button(label).clicked() {
@@ -97,6 +194,27 @@ fn actions(ui: &mut Ui, rule: &Reminder, id: u64, request: &mut Option<Request>)
     if ui.button("Edit").clicked() {
         *request = Some(Request::Edit(id));
     }
+}
+
+fn task_row(ui: &mut Ui, id: u64, root: &str, task: &Task, request: &mut Option<Request>) {
+    ui.separator();
+    ui.add(Label::new(format!("[ ]  {}", task.text)).wrap());
+    let path = Path::new(root).join(&task.file);
+    let full = format!("{}:{}", path.display(), task.line);
+    ui.horizontal(|ui| {
+        if p::glyph_button(ui, "\u{e8c8}", "Copy full path and line").clicked() {
+            ui.ctx().copy_text(full.clone());
+        }
+        let caption = format!("{}:{}", task.file.display(), task.line);
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+        if ui
+            .link(caption)
+            .on_hover_text(format!("Open in Windows Notepad…\n{full}"))
+            .clicked()
+        {
+            *request = Some(Request::OpenSource(id, task.clone()));
+        }
+    });
 }
 
 impl Tomorrow {
@@ -159,6 +277,10 @@ impl Tomorrow {
                             self.shell.notice("Reminder saved");
                         }
                         Some(Pending::Startup) => self.shell.notice("Sign-in option updated"),
+                        Some(Pending::Verify) => self
+                            .shell
+                            .notice("Verification recorded and reminder rearmed"),
+                        Some(Pending::Source) => self.shell.notice("Sent to Windows Notepad"),
                         _ => self.shell.notice("Reminders updated"),
                     }
                 }
@@ -191,6 +313,25 @@ impl Tomorrow {
                 }
             }
             Some(Request::Act(id, Action::Delete)) => self.confirm = Some(Confirm::Delete(id)),
+            Some(Request::Act(id, Action::Verify)) => {
+                if let Some(volume) = view
+                    .book
+                    .rules
+                    .get(&id)
+                    .and_then(|rule| rule.trigger.connected_drive(&view.live))
+                {
+                    self.confirm = Some(Confirm::Verify(
+                        id,
+                        format!("{}\nVolume {}", volume.name, volume.key),
+                    ));
+                }
+            }
+            Some(Request::OpenSource(id, task)) => {
+                if let Some(rule) = view.book.rules.get(&id) {
+                    let path = Path::new(rule.trigger.input()).join(&task.file);
+                    self.confirm = Some(Confirm::OpenSource(id, task, path.display().to_string()));
+                }
+            }
             Some(Request::Act(id, action)) => {
                 self.submit(Pending::Rule, Command::Apply(Change::Apply(id, action)));
             }
@@ -288,7 +429,16 @@ impl Tomorrow {
         }
         let mut request = None;
         ui.spacing_mut().item_spacing.y = p::UNIT;
-        let height = (ui.available_height() - 151.).max(62.);
+        let reserve = if self
+            .selected
+            .and_then(|id| view.book.rules.get(&id))
+            .is_some_and(|r| r.trigger.kind().review())
+        {
+            205.
+        } else {
+            151.
+        };
+        let height = (ui.available_height() - reserve).max(62.);
         ScrollArea::vertical()
             .id_salt("reminders")
             .max_height(height)
@@ -296,7 +446,7 @@ impl Tomorrow {
             .show_rows(ui, 62., matches.len(), |ui, rows| {
                 for i in rows {
                     let (&id, rule) = matches[i];
-                    let text = format!("{}  ·  {}", state(rule), detail(rule));
+                    let text = format!("{}  ·  {}", state(rule), detail(rule, view));
                     let row = p::item(
                         ui,
                         t,
@@ -312,7 +462,7 @@ impl Tomorrow {
                         request = Some(Request::Edit(id));
                     }
                     row.context_menu(|ui| {
-                        actions(ui, rule, id, &mut request);
+                        actions(ui, view, rule, id, &mut request);
                         if ui.button("Delete…").clicked() {
                             request = Some(Request::Act(id, Action::Delete));
                         }
@@ -331,23 +481,26 @@ impl Tomorrow {
                     ui.add(Label::new(rule.message.replace('\n', " ")).truncate())
                         .on_hover_text(&rule.message);
                 });
-                let info = detail(rule);
+                let info = detail(rule, view);
                 let identity = rule
                     .trigger
                     .selection()
                     .map_or_else(|| info.clone(), |c| c.key);
                 ui.add(Label::new(p::small(t, info)).truncate())
                     .on_hover_text(identity);
-                let hint = if rule.state == State::Armed && rule.previous == Some(true) {
+                let hint = if let Some(summary) = review_summary(rule) {
+                    summary
+                } else if rule.state == State::Armed && rule.previous == Some(true) {
                     "Already present. Waiting for it to leave and return.".into()
                 } else if let Some(last) = rule.last_event {
                     format!("Last event  ·  {}", time(last))
                 } else {
                     "No recorded arrival yet".into()
                 };
-                ui.label(p::small(t, hint));
+                ui.add(Label::new(p::small(t, &hint)).truncate())
+                    .on_hover_text(hint);
                 ui.horizontal_wrapped(|ui| {
-                    actions(ui, rule, id, &mut request);
+                    actions(ui, view, rule, id, &mut request);
                     if ui.button("Delete…").clicked() {
                         request = Some(Request::Act(id, Action::Delete));
                     }
@@ -396,8 +549,31 @@ impl Tomorrow {
                         }
                     });
                     ui.add(Label::new(p::section(&rule.message)).wrap());
-                    ui.add(Label::new(rule.trigger.name()).wrap());
-                    ui.horizontal_wrapped(|ui| actions(ui, rule, id, &mut request));
+                    if rule.trigger.kind() == Kind::Backup {
+                        ui.add(Label::new(detail(rule, view)).wrap());
+                        ui.label("Review the latest backup result and test a restore yourself. Tomorrow checks only the volume ID.");
+                    } else {
+                        ui.add(Label::new(rule.trigger.name()).wrap());
+                    }
+                    if let Some(summary) = review_summary(rule) {
+                        ui.add(Label::new(p::small(t, summary)).wrap());
+                    }
+                    ui.horizontal_wrapped(|ui| actions(ui, view, rule, id, &mut request));
+                    if let Discovery::Ready(report) = &rule.discovery {
+                        let root = rule.trigger.input();
+                        for task in report.tasks.iter().take(5) {
+                            task_row(ui, id, root, task, &mut request);
+                        }
+                        if report.tasks.len() > 5 {
+                            CollapsingHeader::new(format!("Show {} more tasks", report.tasks.len() - 5))
+                                .id_salt(("tasks", id))
+                                .show(ui, |ui| {
+                                    for task in report.tasks.iter().skip(5) {
+                                        task_row(ui, id, root, task, &mut request);
+                                    }
+                                });
+                        }
+                    }
                 });
             }
         });
@@ -412,7 +588,7 @@ impl Tomorrow {
             }
         });
         ui.label(p::small(t, "Choose a current Windows context to watch its next arrival. Checked every two seconds."));
-        if source_selector(ui, &mut self.live_kind) {
+        if source_selector(ui, &mut self.live_kind, false) {
             self.live_query.clear();
         }
         if let Some(choice) = live_choices(
@@ -453,9 +629,11 @@ impl Tomorrow {
                 }
             });
             for (title, detail) in [
-                ("Watching Windows", "Minimize to keep watching; closing exits. Only armed rules and the selected live source are checked. An event must span a check. Already present contexts do not fire on launch. Alerts restore the window, flash the taskbar and use the Windows notification sound."),
+                ("Watching Windows", "Minimize to keep watching; closing exits. Armed reminders, unpaused reviews and the selected live source are checked. An event must span a check. Already present contexts do not fire on launch. Alerts restore the window, flash the taskbar and use the Windows notification sound."),
                 ("Matching", "Devices use the Windows Plug and Play instance ID. Folder rules match exact Explorer paths, not file activity. Network selections bind to profile IDs; typed names match any profile of that exact name. A name is not proof of a trusted network."),
-                ("Local data", "Reminder messages, targets and alert states are saved on this PC as readable JSON. Unselected device, folder and network lists are not stored. No cloud account or network probes."),
+                ("Backup reviews", "Choose a mounted removable or USB volume, then verify your backup manually. Tomorrow records your confirmation, not backup contents. A due review alerts on reconnection. Backup and project snoozes wait for the target to be present after the timer ends."),
+                ("Project tasks", "Only explicitly allowed projects are scanned on return, up to 128 UTF-8 Markdown notes and 100 tasks. Links and hidden paths are skipped; local .gitignore, .ignore and .tomorrowignore rules apply. Open a source in Notepad or copy its location. Recheck after editing your notes."),
+                ("Local data", "Reminder messages, targets, verification dates and alert states are saved on this PC as readable JSON. Discovered task text and unselected Windows contexts stay in memory. No cloud account or network probes."),
                 ("Keyboard", "Ctrl+N  New reminder      Ctrl+Enter  Save      Ctrl+F  Search\nF5  Recheck Windows      Ctrl+B  Toggle sidebar\nDouble-click to edit or right-click a reminder for more actions."),
             ] {
                 p::panel(ui, t, |ui| {
@@ -477,6 +655,16 @@ impl Tomorrow {
                 "This removes the reminder and its alert history from this PC.",
                 "Delete",
             ),
+            Confirm::Verify(..) => (
+                "Record a manual verification?",
+                "Confirm that you checked your backup on this drive. Tomorrow records the time and rearms the review; it does not read, verify or modify backup files.",
+                "Mark verified",
+            ),
+            Confirm::OpenSource(..) => (
+                "Open this note in Windows Notepad?",
+                "Tomorrow rechecks the task and opens the file without editing it. Use the line number below to find the task.",
+                "Open note",
+            ),
             Confirm::Startup(true) => (
                 "Start Tomorrow at sign-in?",
                 "Add a Rusty Tomorrow entry to the Run key for your Windows account. It starts minimized.",
@@ -497,6 +685,16 @@ impl Tomorrow {
         let t = self.shell.t;
         if p::dialog(ctx, t, title, |ui| {
             ui.label(detail);
+            match confirm {
+                Confirm::Verify(_, name) => {
+                    ui.add(Label::new(name).wrap());
+                }
+                Confirm::OpenSource(_, task, path) => {
+                    ui.add(Label::new(path).wrap());
+                    ui.label(p::section(format!("Line {}", task.line)));
+                }
+                _ => {}
+            }
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel").clicked();
                 accepted = p::primary(ui, t, action).clicked();
@@ -507,6 +705,15 @@ impl Tomorrow {
             && accepted
         {
             match value {
+                Confirm::Verify(id, _) => {
+                    self.submit(
+                        Pending::Verify,
+                        Command::Apply(Change::Apply(id, Action::Verify)),
+                    );
+                }
+                Confirm::OpenSource(id, task, _) => {
+                    self.submit(Pending::Source, Command::OpenSource(id, task));
+                }
                 Confirm::Delete(id) => {
                     if self.draft.id == Some(id) {
                         self.draft = Draft::new(Kind::Device);
@@ -555,7 +762,16 @@ impl Tomorrow {
         if self.pending.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Saving…");
+                ui.label(if matches!(self.pending, Some(Pending::Source)) {
+                    "Checking note…"
+                } else {
+                    "Saving…"
+                });
+            });
+        } else if view.book.rules.values().any(|r| r.discovery.pending()) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking Markdown tasks…");
             });
         } else if self.page != 1 && view.alerts() > 0 {
             ui.horizontal(|ui| {

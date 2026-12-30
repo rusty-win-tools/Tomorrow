@@ -4,16 +4,35 @@
 
 [Download Tomorrow for Windows](https://github.com/rusty-win-tools/Tomorrow/releases/latest)
 
-Tomorrow shows a local reminder when a device arrives, a project folder opens in File Explorer, or Windows connects to a network. These are **state transitions**, not scheduled alarms.
+Tomorrow shows a local reminder when a device arrives, a project folder opens in File Explorer, or Windows connects to a network. It can also remind you to check an external backup or show unfinished tasks from a project you choose. These are **state transitions**, not scheduled alarms.
 
 ## Set a reminder
 
 1. Select **New reminder** and enter a message. Choose a target from the live Windows list or enter it directly. **Live now** also lets you start from an existing context.
 2. Save. The first successful check is a baseline: something already present must disappear and return. Failed checks are shown and do not count as a disconnect. Minimize Tomorrow to keep watching; closing it stops monitoring.
 3. A matching change restores a minimized window, flashes the taskbar and requests the Windows information sound. The **Alerts** page retains unhandled reminders. Sound and taskbar behavior depend on Windows.
-4. **Snooze** resurfaces that alert after 10 minutes or one hour, even if the context has gone away. **Rearm** waits for a new arrival. **Dismiss** pauses the rule until you rearm it. Double-click a reminder to edit, or right-click for actions. Editing only the text preserves the state; changing the target rearms it. Deletion requires confirmation.
+4. **Snooze** resurfaces an alert after 10 minutes or one hour. Ordinary reminders can return even if the context has gone away; backup and project reviews wait for the matching context to be present after the timer ends. **Rearm** waits for a new arrival. **Dismiss** pauses the rule until you rearm it. Double-click a reminder to edit, or right-click for actions. Editing only the text preserves the state; changing the target rearms it. Deletion requires confirmation.
 
 **Shortcuts:** Ctrl+N compose · Ctrl+Enter save · Ctrl+F find/filter · F5 recheck Windows · Ctrl+B toggle sidebar. Drop a folder to start a draft. The sidebar switches themes.
+
+## Verify an external backup
+
+1. Connect the backup drive. Choose **New reminder → Backup drive** or **Live now → Backup drive**. Select the mounted volume by its current drive letter and Windows volume ID. Set **Review every** to 1–365 days (default 30), customize the reminder if useful and save.
+2. The first review is due on the next reconnection. **Reminders** shows the last verification and when the next one is due. Becoming due while continuously connected is not an arrival. Reconnecting before the due time does not alert.
+3. Review the latest result in your backup software and test a restore yourself. With the same volume connected, select **Mark verified…** and confirm. Tomorrow records the current time and rearms the review. This also works from the selected reminder if you already checked it before the first alert. Snoozing or rearming never counts as verification.
+
+Tomorrow uses only Windows mount and storage metadata for this feature. It does **not** inspect backup contents, handle credentials, run backups or certify recoverability. A review follows the volume GUID on this PC, not a drive letter or name. A different disk reusing the letter won't match. Reformatting or repartitioning can change the GUID; select the new volume to start fresh. Changing just the interval retains your last check. Multiple volumes on a disk are separate targets.
+
+## Return to unfinished Markdown tasks
+
+1. Choose **New reminder → Markdown tasks**. Browse to a local project subfolder or select it from **Live now**. Dropping a folder starts an ordinary folder draft; switch to **Markdown tasks** to keep that path. Check **Allow read-only Markdown scans in this folder** and save. Changing the path requires fresh consent. Ordinary **Folder** reminders never scan files.
+2. Leave the exact project folder in Explorer and return after a check. Tomorrow scans once on that return, not on each poll or edit. An unfinished list item such as `- [ ] Compare the designs` appears in **Alerts** with the relative filename and line. Checked items and fenced code examples are ignored. An empty result does not raise an alert. One rule per project groups all matches; repeated observations and open alerts don't generate duplicate prompts.
+3. Select a source link, review the path and line, and confirm to open the file in **Windows Notepad**. The link rechecks scope and the task before opening; it does not automatically jump to the line. The adjacent copy button copies the full `path:line` for another editor. Tomorrow never changes a checkbox or writes to your notes.
+4. After editing in your own editor, choose **Recheck tasks** to update the alert without a new prompt. A complete check finding no unfinished tasks clears it; an incomplete check keeps it available for retry. **Rearm** requests another check on the next return, even for unchanged tasks. **Dismiss** stops future checks until rearmed; delete the reminder to remove the opt-in. Active alerts are reread after restart, and snoozed projects are rescanned when the snooze expires with the folder open.
+
+Scans run on a background thread and read UTF-8 `.md` and `.markdown` files. Task previews use up to 280 characters of the checkbox line. Limits per scan: six subfolder levels, 128 directories, 4,096 entries, 128 notes, 256 KiB per note, 4 MiB total including ignore rules, 100 tasks and a three-second cooperative time budget. An individual Windows I/O call can take longer. The reminder reports skipped items, scan limits or errors; use a narrower project if necessary.
+
+Local `.gitignore`, `.ignore` and `.tomorrowignore` patterns apply from the chosen folder down, including nested rules and negations. No parent or global configuration is read. Unreadable or invalid ignore files block that subtree (limits: 32 KiB, 512 lines, 1,024 bytes per line). Hidden, system, offline and dot-prefixed entries, generated directories such as `node_modules`, `target`, `dist`, `build`, `vendor`, `bin`, `obj` and `__pycache__`, files with multiple hard links, and reparse points such as symlinks and junctions are skipped. Drive roots, network shares and roots reached through links are unsupported.
 
 ## What counts as a match?
 
@@ -22,18 +41,22 @@ Tomorrow shows a local reminder when a device arrives, a project folder opens in
 | Device | Configuration Manager's **present** Plug and Play device instance IDs. Names are for display only. Use the full instance ID. Devices without serials can have port-specific IDs. A paired or virtual device that Windows always reports present cannot generate a new arrival. |
 | Folder | The exact, case-insensitive absolute path reported by Explorer's Shell Windows automation interface. Browse, drop or type the folder. Subfolders, editing a file, another application opening the directory, and virtual shell views do not count. Only windows/tabs exposed by Explorer are visible. Aliases, junctions and alternate path spellings are not resolved. |
 | Network | Windows Network List Manager connected profiles, including wired networks. Select a live office profile to match its GUID, even if its name changes. Typing a profile name instead matches any profile of that name, case-insensitively, not a substring. A profile name is not proof of trust. No Internet access test is used. |
+| Backup drive | A mounted removable volume, or a fixed disk Windows reports as USB, with a drive letter and a volume GUID. If missing, check that it is mounted, unlocked and reported as removable or USB; some controllers do not expose a usable bus type. |
+| Markdown tasks | The same exact Explorer-folder transition as **Folder**, followed by a scoped scan of the selected local project. Opening an editor or just changing a file does not trigger it. |
 
-Only armed rule types and the currently inspected source are sampled, about every two seconds per source, on background threads. Brief transitions between checks, arrivals while closed, and openings of additional windows for a folder already present can be missed. Monitoring resumes with a fresh baseline at launch. Saved alerts and snoozes survive restarts.
+Only armed ordinary rules, unpaused reviews and the currently inspected source are sampled, about every two seconds per source, on background threads. Brief transitions between checks, arrivals while closed, and openings of additional windows for a folder already present can be missed. Monitoring resumes with a fresh baseline at launch. Saved alerts and snoozes survive restarts.
 
 ## Startup and privacy
 
 **Settings → Start at sign-in** is optional. Confirmation adds a quoted `--startup` command for this executable under the current user's `Software\Microsoft\Windows\CurrentVersion\Run` key as `Rusty Tomorrow`. It starts minimized unless alerts are waiting. Turn it off before moving or deleting the executable. Tomorrow refuses to replace or remove another command with the same name. Windows policy or Startup Apps settings can prevent launch.
 
-Plaintext reminders, selected identities and alert state stay in `%LOCALAPPDATA%\Tomorrow\reminders.json`. Writes are staged locally. Malformed data or a detected external change blocks replacement; check the file and restart. Unselected live lists are held only in memory. No content scanning, cloud service, telemetry, account, scheduled task or background service is needed.
+Plaintext data stays under `%LOCALAPPDATA%\Tomorrow`. Ordinary rules keep the original `reminders.json` format. Backup and Markdown rules, selected identities, verification dates and alert states use `reviews.json`; older builds ignore this separate file, so switching back does not erase these reviews. Create a new reminder to switch between ordinary rules and reviews. Writes are staged locally. Malformed data or a detected external change blocks replacement; check the files and restart.
+
+Tomorrow keeps unselected live lists, discovered note locations and task previews only in memory. If you choose to copy a location or open a note, Windows clipboard history or Notepad may retain it according to your settings. Markdown discovery is opt-in and local. Tomorrow does not send the data to a cloud service or use telemetry, accounts, scheduled tasks or a background service.
 
 ## Build
 
-Use Windows 10/11, current stable Rust MSVC, MSVC build tools and the Windows SDK. Dependencies include the vendored `pulse_ui`/eframe UI, `windows`, `windows-sys`, `winreg`, `serde`, `rfd`, `chrono`, `tempfile` and `winresource`.
+Use Windows 10/11, current stable Rust MSVC, MSVC build tools and the Windows SDK. Dependencies include the vendored `pulse_ui`/eframe UI, `windows`, `windows-sys`, `winreg`, `serde`, `rfd`, `chrono`, `ignore`, `pulldown-cmark`, `tempfile` and `winresource`.
 
 ```powershell
 cargo test --locked

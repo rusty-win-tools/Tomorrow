@@ -1,7 +1,10 @@
-use crate::reminders::{Choice, Kind, folder_path};
+use crate::reminders::{Choice, Kind, folder_path, volume_id};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
+    io,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr::{null, null_mut},
 };
@@ -24,7 +27,20 @@ use windows::{
 };
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
-    System::Diagnostics::Debug::MessageBeep,
+    Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_NOT_READY},
+    Storage::FileSystem::{
+        BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, GetLogicalDrives,
+        GetVolumeNameForVolumeMountPointW,
+    },
+    System::{
+        Diagnostics::Debug::MessageBeep,
+        IO::DeviceIoControl,
+        Ioctl::{
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
+            STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+        },
+        WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_UNKNOWN},
+    },
     UI::WindowsAndMessaging::{
         FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IsIconic, MB_ICONINFORMATION, SW_RESTORE,
         ShowWindowAsync,
@@ -52,8 +68,11 @@ pub fn notify(hwnd: isize) {
 }
 
 pub fn sample(kind: Kind, labels: &mut HashMap<String, String>) -> Result<Vec<Choice>> {
-    if kind == Kind::Device {
-        return devices(labels);
+    let kind = kind.source();
+    match kind {
+        Kind::Device => return devices(labels),
+        Kind::Backup => return drives(labels),
+        _ => {}
     }
     // The shell and NLM proxies stay on the sampling thread and drop before uninitialization.
     unsafe {
@@ -68,6 +87,130 @@ pub fn sample(kind: Kind, labels: &mut HashMap<String, String>) -> Result<Vec<Ch
         CoUninitialize();
     }
     result
+}
+
+fn usb_storage(letter: char) -> Option<bool> {
+    // Allow room for the variable tail some drivers require, but use only the bus type.
+    #[repr(C)]
+    struct Descriptor {
+        device: STORAGE_DEVICE_DESCRIPTOR,
+        _tail: [u8; 4096],
+    }
+
+    // Zero desired access allows descriptor queries, not reading the volume's contents.
+    let volume = File::options()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\{letter}:"))
+        .ok()?;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut descriptor = Descriptor {
+        device: STORAGE_DEVICE_DESCRIPTOR::default(),
+        _tail: [0; 4096],
+    };
+    let mut bytes = 0;
+    let success = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut descriptor).cast(),
+            size_of_val(&descriptor) as u32,
+            &mut bytes,
+            null_mut(),
+        )
+    };
+    let required = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType)
+        + size_of_val(&descriptor.device.BusType);
+    (success != 0 && bytes as usize >= required).then_some(descriptor.device.BusType == BusTypeUsb)
+}
+
+fn mount_guid(path: &str) -> Result<String> {
+    let guid = path
+        .strip_prefix(r"\\?\Volume{")
+        .and_then(|s| s.strip_suffix("}\\"))
+        .filter(|value| volume_id(value))
+        .context("Windows returned an invalid volume ID")?;
+    Ok(guid.to_ascii_lowercase())
+}
+
+fn drives(labels: &mut HashMap<String, String>) -> Result<Vec<Choice>> {
+    let mask = unsafe { GetLogicalDrives() };
+    ensure!(mask != 0, "Cannot enumerate mounted drives");
+    let mut current = HashMap::new();
+    let mut external = Vec::new();
+    for index in 0..26 {
+        if mask & (1 << index) == 0 {
+            continue;
+        }
+        let letter = char::from(b'A' + index);
+        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        let tracked = labels.values().any(|v| v.starts_with(letter));
+        ensure!(
+            kind != DRIVE_UNKNOWN || !tracked,
+            "Drive {letter}: is temporarily unavailable"
+        );
+        if !matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED) {
+            continue;
+        }
+        let mut name = [0u16; 64];
+        if unsafe {
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error().map(|e| e as u32),
+                Some(ERROR_NOT_READY | ERROR_DEVICE_NOT_CONNECTED)
+            ) || (kind == DRIVE_FIXED && !tracked && usb_storage(letter) != Some(true))
+            {
+                continue;
+            }
+            return Err(error).context(format!("Cannot identify drive {letter}:"));
+        }
+        let end = name
+            .iter()
+            .position(|&v| v == 0)
+            .context("Incomplete volume identity")?;
+        let key = mount_guid(&String::from_utf16(&name[..end])?)?;
+        if current.contains_key(&key) {
+            continue;
+        }
+        // Cache the bus classification by GUID (never by reusable drive letter).
+        if kind == DRIVE_FIXED {
+            let usb = labels
+                .get(&key)
+                .map(|s| !s.is_empty())
+                .or_else(|| usb_storage(letter));
+            if usb == Some(false) {
+                current.insert(key, String::new());
+                continue;
+            }
+            if usb.is_none() {
+                continue;
+            }
+        }
+        let description = if kind == DRIVE_FIXED {
+            "USB drive"
+        } else {
+            "Removable drive"
+        };
+        let name = format!(r"{letter}:\  ·  {description}");
+        current.insert(key.clone(), name.clone());
+        external.push(Choice { key, name });
+    }
+    ensure!(
+        mask == unsafe { GetLogicalDrives() },
+        "Mounted drives changed during the check"
+    );
+    *labels = current;
+    Ok(external)
 }
 
 fn networks() -> Result<Vec<Choice>> {
