@@ -570,6 +570,7 @@ mod tests {
     #[test]
     fn backup_verification_rechecks_the_volume_after_confirmation() -> Result<()> {
         const EXPECTED: &str = "ab676f48-a03e-4577-af45-38ee1b9b087d";
+        const REPLACEMENT_VOLUME: &str = "18d4d7e1-c19b-4127-b0c7-8bc303a961ac";
         let dir = tempfile::Builder::new()
             .prefix("verification-")
             .tempdir_in(std::env::current_dir()?)?;
@@ -595,7 +596,7 @@ mod tests {
         check["confirmed"] = json!(true);
         session.read = |_, _| {
             Ok(vec![Choice {
-                key: "18d4d7e1-c19b-4127-b0c7-8bc303a961ac".into(),
+                key: REPLACEMENT_VOLUME.into(),
                 name: "E: USB".into(),
             }])
         };
