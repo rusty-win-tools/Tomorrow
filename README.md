@@ -6,7 +6,7 @@ Tomorrow shows a local reminder when a device arrives, a project folder opens in
 
 ## Windows downloads
 
-Sign in to GitHub with access to this repository. Check **Settings > System > About > System type** if you're unsure which file to use.
+Choose the download that matches **Settings > System > About > System type**. No GitHub account is required.
 
 | Your PC | Installer | Portable |
 | --- | --- | --- |
@@ -17,7 +17,9 @@ Sign in to GitHub with access to this repository. Check **Settings > System > Ab
 - **Portable:** Extract the ZIP to a folder and run `Tomorrow.exe`. No setup is required.
 
 The [latest release](https://github.com/rusty-win-tools/Tomorrow/releases/latest) includes standalone executables and checksums.
-To check a download, compare its `Get-FileHash` result in PowerShell with the entry for that filename in `SHA256SUMS.txt` (portable files) or `MSI-SHA256SUMS.txt` (installers).
+To verify an MSI, ZIP or EXE, open PowerShell in your download folder and run
+`Get-FileHash .\Tomorrow-windows-x64.msi -Algorithm SHA256`, replacing the filename with yours.
+Compare the hash with the entry for that filename in `SHA256SUMS.txt` from the same release.
 
 ## Set a reminder
 
@@ -69,6 +71,16 @@ Only armed ordinary rules, unpaused reviews and the currently inspected source a
 Plaintext data stays under `%LOCALAPPDATA%\Tomorrow`. Ordinary rules keep the original `reminders.json` format. Backup and Markdown rules, selected identities, verification dates and alert states use `reviews.json`; older builds ignore this separate file, so switching back does not erase these reviews. Create a new reminder to switch between ordinary rules and reviews. Writes are staged locally. Malformed data or a detected external change blocks replacement; check the files and restart.
 
 Tomorrow keeps unselected live lists, discovered note locations and task previews only in memory. If you choose to copy a location or open a note, Windows clipboard history or Notepad may retain it according to your settings. Markdown discovery is opt-in and local. Tomorrow does not send the data to a cloud service or use telemetry, accounts, Windows Task Scheduler or a background service.
+
+## Worksets and offline guide
+
+Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
+saved worksets and the built-in guide. Press Enter to open the first matching page.
+Choose **Build**, add pages in the order you use them, rearrange the steps and
+save a named workset. Reopen it under **Saved** and choose a step to go there.
+Press **Ctrl+Alt+J** again to pick up at the next step. A step changes the view;
+it never automatically runs a command. Up to 24 worksets are stored locally in
+`worksets.txt` alongside appearance settings.
 
 ## Build
 
