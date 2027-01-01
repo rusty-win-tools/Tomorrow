@@ -77,6 +77,13 @@ Plaintext data stays under `%LOCALAPPDATA%\Rusty\Tomorrow.WinUI`. Ordinary rules
 
 Tomorrow keeps unselected live lists, discovered note locations and task previews only in memory. If you choose to copy a location or open a note, Windows clipboard history or Notepad may retain it according to your settings. Markdown discovery is opt-in and local. Tomorrow does not send the data to a cloud service or use telemetry, accounts, Windows Task Scheduler or a background service.
 
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
+
 ## Worksets and offline guide
 
 Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
