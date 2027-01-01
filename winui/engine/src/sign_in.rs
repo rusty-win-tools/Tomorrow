@@ -12,15 +12,16 @@ use winreg::{
 };
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const NAME: &str = "Rusty Tomorrow (WinUI preview)";
+const NAME: &str = "Rusty Tomorrow (WinUI)";
+const LAUNCHER: &str = "Tomorrow.exe";
 
 fn command(path: &Path) -> Result<String> {
     ensure!(
         crate::store::local(path)
             && path
                 .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("RustyTomorrow.exe")),
-        "Use the local WinUI preview launcher."
+                .is_some_and(|name| name.eq_ignore_ascii_case(LAUNCHER)),
+        "Use the local Tomorrow launcher."
     );
     let text = path.to_str().context("Unsupported launcher path.")?;
     let value = format!("\"{text}\"");
@@ -73,7 +74,7 @@ fn requested(request: &Value, current: bool) -> Result<Option<bool>> {
 }
 
 pub fn handle(request: &Value) -> Result<Value> {
-    // A packaged installation must use its own manifest task, never the preview's Run value.
+    // A packaged installation must use its own manifest task, never the desktop Run value.
     match unsafe { GetCurrentPackageFullName(&mut 0, None) } {
         APPMODEL_ERROR_NO_PACKAGE => {}
         ERROR_INSUFFICIENT_BUFFER | ERROR_SUCCESS => {
@@ -85,7 +86,7 @@ pub fn handle(request: &Value) -> Result<Value> {
         }
         error => bail!("Cannot verify Windows package identity ({}).", error.0),
     }
-    let launcher = std::env::current_exe()?.with_file_name("RustyTomorrow.exe");
+    let launcher = std::env::current_exe()?.with_file_name(LAUNCHER);
     let expected = command(&launcher)?;
     ensure!(launcher.is_file(), "The WinUI launcher is unavailable.");
     let current = match HKCU.open_subkey_with_flags(KEY, KEY_QUERY_VALUE) {
@@ -124,12 +125,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_owns_only_its_exact_quoted_launcher() -> Result<()> {
-        let value = command(Path::new(r"C:\Example Folder\RustyTomorrow.exe"))?;
-        assert_eq!(value, "\"C:\\Example Folder\\RustyTomorrow.exe\"");
+    fn release_owns_only_its_exact_quoted_launcher() -> Result<()> {
+        let value = command(Path::new(r"C:\Example Folder\Tomorrow.exe"))?;
+        assert_eq!(value, "\"C:\\Example Folder\\Tomorrow.exe\"");
         assert!(!owned(None, &value)?);
         assert!(owned(Some(&value), &value)?);
-        assert!(owned(Some(r"C:\Another\RustyTomorrow.exe"), &value).is_err());
+        assert!(owned(Some(r"C:\Another\Tomorrow.exe"), &value).is_err());
+        assert!(command(Path::new(r"C:\Example\RustyTomorrow.exe")).is_err());
         assert!(command(Path::new(r"C:\Example\rusty-tomorrow-engine.exe")).is_err());
         Ok(())
     }

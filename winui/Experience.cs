@@ -14,32 +14,32 @@ public sealed partial class MainWindow
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? watch;
     private readonly SemaphoreSlim reminderGate = new(1, 1);
     private readonly List<InfoBar> watchWarnings = [];
-    private readonly List<TextBlock> watchSummaries = [];
+    private readonly List<(TextBlock Totals, TextBlock Activity)> watchSummaries = [];
     private readonly List<Button> reviewAlerts = [];
     private static readonly string[] Kinds = ["Device", "Folder", "Network", "Backup drive", "Markdown tasks"];
     private JsonElement snapshot, editing, selectedTarget;
-    private bool changing, dirty, submitting;
+    private bool changing, dirty, submitting, restoringTarget;
     private string? allowedFolder;
     private Action<JsonElement>? showBook, showAlerts;
     private Action<ulong>? selectSaved;
     private Action? showLive;
     private readonly TextBox findAlert = new() { PlaceholderText = "Search active alerts" };
-    private readonly ComboBox triggerType = new() { Header = "When", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private readonly ComboBox triggerType = new() { Header = "When", MinWidth = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox message = new() { Header = "Remind me to", AcceptsReturn = true,
-        TextWrapping = TextWrapping.Wrap, MinHeight = 92, MaxLength = 500, PlaceholderText = "What should you remember?" };
+        TextWrapping = TextWrapping.Wrap, MinHeight = 92, MaxHeight = 162, MaxLength = 500, PlaceholderText = "What should you remember?" };
     private readonly TextBox target = new();
-    private readonly TextBlock guidance = Paragraph("");
-    private readonly TextBlock binding = Paragraph("");
+    private readonly TextBlock guidance = Hint("");
+    private readonly TextBlock binding = Hint("");
     private readonly TextBlock draftTitle = Heading("New reminder");
-    private readonly CheckBox allow = new() { Content = "Allow read-only Markdown scans in this folder" };
+    private readonly CheckBox allow = new() { Content = Paragraph("Allow read-only Markdown scans in this folder") };
     private readonly NumberBox days = new() { Header = "Review every · days", Minimum = 1, Maximum = 365,
         Value = 30, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline };
     private readonly ToggleSwitch inspect = new() { Header = "Live Windows contexts", OffContent = "Off", OnContent = "Watching" };
     private readonly TextBox findTarget = new() { PlaceholderText = "Find a name, path or ID" };
     private readonly ListView liveList = new();
     private readonly List<JsonElement> liveTargets = [];
-    private readonly TextBlock liveStatus = Paragraph("");
-    private readonly TextBlock liveChecked = Caption("");
+    private readonly TextBlock liveStatus = Hint("");
+    private readonly TextBlock liveChecked = RustyUi.Cell("", numeric: true, muted: true);
     private readonly Button browse = new() { Content = "Browse…" };
     private readonly ContentControl composer = new()
     {
@@ -62,21 +62,29 @@ public sealed partial class MainWindow
         return panel;
     }
 
-    private static StackPanel Buttons(params UIElement[] items)
+    private static TextBlock Hint(string text)
     {
-        var panel = Stack(items);
-        panel.Orientation = Orientation.Horizontal;
-        return panel;
+        var hint = Caption(text);
+        hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
+        return hint;
     }
 
-    private static Grid Split(FrameworkElement first, FrameworkElement second, double ratio)
+    private static Grid Beside(FrameworkElement content, FrameworkElement action)
     {
-        var layout = new Grid { ColumnSpacing = 16 };
-        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(ratio, GridUnitType.Star) });
-        layout.ColumnDefinitions.Add(new ColumnDefinition());
-        Grid.SetColumn(second, 1);
-        layout.Children.Add(first);
-        layout.Children.Add(second);
+        var layout = RustyUi.Cells((content, 1), (action, 1));
+        layout.ColumnDefinitions[1].Width = GridLength.Auto;
+        return layout;
+    }
+
+    private static Grid Inspector(FrameworkElement list, FrameworkElement details, double weight)
+    {
+        const double breakpoint = 670;
+        var layout = RustyUi.Pair(list, details, breakpoint, weight);
+        // Both panes scroll independently, including when stacked in a short window.
+        layout.RowDefinitions[0].Height = new GridLength(1, GridUnitType.Star);
+        layout.SizeChanged += (_, args) => layout.RowDefinitions[1].Height = args.NewSize.Width < breakpoint
+            ? new GridLength(1.3, GridUnitType.Star) : GridLength.Auto;
         return layout;
     }
 
@@ -114,9 +122,12 @@ public sealed partial class MainWindow
     private Grid WithStatus(FrameworkElement body, bool alerts = false)
     {
         var bar = new InfoBar { Severity = InfoBarSeverity.Warning, IsClosable = false };
-        var summary = Caption("Loading reminders…");
+        var summary = Hint("Loading reminders…");
+        var activity = Hint("");
+        activity.TextAlignment = TextAlignment.Right;
+        summary.VerticalAlignment = activity.VerticalAlignment = VerticalAlignment.Center;
         watchWarnings.Add(bar);
-        watchSummaries.Add(summary);
+        watchSummaries.Add((summary, activity));
         bar.ActionButton = ActionButton("Recheck", async () =>
         {
             if (Has(snapshot) && Read(snapshot, "warning").Length > 0) await SendAsync(new { op = "retry" });
@@ -125,7 +136,11 @@ public sealed partial class MainWindow
         var review = ActionButton("Review alerts", ReviewAlerts);
         review.Visibility = Visibility.Collapsed;
         if (!alerts) reviewAlerts.Add(review);
-        return Above(Stack(Row(new Grid(), summary, review), bar), body);
+        var status = RustyUi.Inset(Beside(RustyUi.Pair(summary, activity, 450), review));
+        status.Padding = new(12, 7, 12, 7);
+        var header = Stack(status, new ScrollViewer { Content = bar, MaxHeight = 124 });
+        header.Spacing = 0;
+        return Above(header, body);
     }
 
     private async Task SendAsync(object request)
@@ -142,9 +157,13 @@ public sealed partial class MainWindow
             int armed = rules.EnumerateArray().Count(rule => Read(rule, "state") == "armed");
             int pending = rules.EnumerateArray().Count(rule => Test(rule, "scanning"));
             var checkedAt = DateTimeOffset.FromUnixTimeSeconds(snapshot.GetProperty("checked").GetInt64()).ToLocalTime();
-            foreach (var line in watchSummaries)
-                line.Text = $"{rules.GetArrayLength()} reminders  ·  {armed} armed  ·  {alerts} alerts  ·  {checkedAt:T}  ·  " +
-                    (pending == 0 ? "Minimize to keep watching" : $"Checking {pending} projects…");
+            foreach (var (totals, activity) in watchSummaries)
+            {
+                int count = rules.GetArrayLength();
+                totals.Text = $"{count} {(count == 1 ? "reminder" : "reminders")}  ·  {armed} armed  ·  {alerts} {(alerts == 1 ? "alert" : "alerts")}";
+                activity.Text = $"Checked {checkedAt:T}  ·  " +
+                    (pending == 0 ? "Minimize to keep watching" : $"Checking {pending} {(pending == 1 ? "project" : "projects")}…");
+            }
             foreach (var button in reviewAlerts) button.Visibility = ShowIf(alerts > 0);
             retrySaves.Visibility = ShowIf(Read(snapshot, "warning").Length > 0);
             string error = string.Join("\n", new[] { Read(snapshot, "warning"), Read(snapshot, "errors") }.Where(x => x.Length > 0));
@@ -178,7 +197,11 @@ public sealed partial class MainWindow
         catch (Exception error)
         {
             watch?.Stop();
-            foreach (var summary in watchSummaries) summary.Text = "Monitoring paused · Refresh to retry";
+            foreach (var (totals, activity) in watchSummaries)
+            {
+                totals.Text = "Monitoring paused";
+                activity.Text = "Refresh to retry";
+            }
             foreach (var bar in watchWarnings)
             {
                 bar.Message = $"Monitoring paused: {error.Message} Check local data in Settings. Existing files will not be replaced.";
@@ -234,8 +257,14 @@ public sealed partial class MainWindow
             if (await ConfirmAsync("Open this note in Notepad?", $"{location}\n\nCheck the line in your editor. Tomorrow never edits your notes.", "Open"))
                 await SendAsync(new { op = "source", id = rule.GetProperty("id"), stamp = rule.GetProperty("action_stamp"), task, confirmed = true });
         });
-        return Card(Stack(Paragraph($"☐  {Read(task, "text")}"),
-            Paragraph($"{Read(task, "file")} · line {task.GetProperty("line")}"), Buttons(open, copy)));
+        AutomationProperties.SetName(open, $"Open note: {location}");
+        AutomationProperties.SetName(copy, $"Copy location: {location}");
+        var taskRow = Stack(Paragraph($"☐  {Read(task, "text")}"),
+            RustyUi.Cells((Hint(Read(task, "file")), 2.8),
+                (RustyUi.Cell($"Line {task.GetProperty("line")}", numeric: true, muted: true), 1)),
+            RustyUi.Toolbar(open, copy));
+        taskRow.Spacing = 6;
+        return RustyUi.Inset(taskRow);
     }
 
     private StackPanel Details(JsonElement rule)
@@ -243,22 +272,32 @@ public sealed partial class MainWindow
         var state = Read(rule, "state");
         var title = Heading(Read(rule, "message"));
         title.TextWrapping = TextWrapping.Wrap;
-        var details = Stack(title, Paragraph(Read(rule, "condition")), Paragraph(Read(rule, "name")),
-            Paragraph($"{Read(rule, "status")}  ·  {Read(rule, "current")}"));
+        title.TextTrimming = TextTrimming.None;
+        var name = Paragraph(Read(rule, "name"));
+        name.IsTextSelectionEnabled = true;
+        var details = Stack(Beside(Paragraph(Read(rule, "status")), RustyUi.Badge(Read(rule, "kind"))), title);
+        if (state == "alert")
+            details.Children.Add(RustyUi.Toolbar(ActionButton("Snooze 10 min", () => ApplyAsync(rule, "snooze", 10)),
+                ActionButton("Snooze 1 hr", () => ApplyAsync(rule, "snooze", 60))));
+        var context = Stack(Hint(Read(rule, "condition")), name, Hint(Read(rule, "current")));
+        context.Spacing = 6;
         if (rule.GetProperty("selected") is { ValueKind: JsonValueKind.Object } selected)
         {
-            var identity = Paragraph(Read(selected, "key"));
-            identity.IsTextSelectionEnabled = true;
-            details.Children.Add(identity);
-            details.Children.Add(ActionButton("Copy identity", () => CopyText(identity.Text, "Copied the identity.")));
+            string key = Read(selected, "key");
+            if (key != name.Text)
+            {
+                var identity = Hint(key);
+                identity.IsTextSelectionEnabled = true;
+                context.Children.Add(identity);
+            }
+            context.Children.Add(ActionButton("Copy identity", () => CopyText(key, "Copied the identity.")));
         }
-        if (Read(rule, "event") is { Length: > 0 } last) details.Children.Add(Caption($"Last arrival · {last}"));
+        details.Children.Add(RustyUi.Inset(context));
+        if (Read(rule, "event") is { Length: > 0 } last)
+            details.Children.Add(RustyUi.Cells((Hint("Last arrival"), 1), (RustyUi.Cell(last, numeric: true), 1.45)));
         if (Read(rule, "detail") is { Length: > 0 } detail) details.Children.Add(Paragraph(detail));
-        if (state == "alert")
-            details.Children.Add(Buttons(ActionButton("Snooze 10 min", () => ApplyAsync(rule, "snooze", 10)),
-                ActionButton("Snooze 1 hr", () => ApplyAsync(rule, "snooze", 60))));
         if (Read(rule, "kind") == "Backup drive")
-            details.Children.Add(Paragraph("Review your backup and test recovery yourself. Tomorrow checks only the volume identity."));
+            details.Children.Add(Hint("Review your backup and test recovery yourself. Tomorrow checks only the volume identity."));
         if (Test(rule, "can_verify"))
             details.Children.Add(ActionButton("Mark verified…", () => ApplyAsync(rule, "verify"), true));
         else if (Read(rule, "kind") == "Backup drive" && state != "dismissed")
@@ -269,19 +308,20 @@ public sealed partial class MainWindow
             details.Children.Add(ActionButton("Recheck tasks", () => ApplyAsync(rule, "recheck"), true));
         }
         if (state == "alert")
-            details.Children.Add(Caption("Rearm waits for the next arrival. Dismiss pauses the rule."));
-        var actions = Buttons();
+            details.Children.Add(Hint("Rearm waits for the next arrival. Dismiss pauses the rule."));
+        var actions = RustyUi.Toolbar();
         if (state != "armed") actions.Children.Add(ActionButton("Rearm", () => ApplyAsync(rule, "rearm")));
         if (state != "dismissed") actions.Children.Add(ActionButton("Dismiss", () => ApplyAsync(rule, "dismiss")));
+        actions.Children.Add(ActionButton("Edit", () => OpenDraftAsync(rule)));
+        actions.Children.Add(ActionButton("Delete…", () => ApplyAsync(rule, "delete")));
         details.Children.Add(actions);
-        details.Children.Add(Buttons(ActionButton("Edit", () => OpenDraftAsync(rule)),
-            ActionButton("Delete…", () => ApplyAsync(rule, "delete"))));
         var content = Stack(Card(details));
         var tasks = rule.GetProperty("tasks").EnumerateArray().ToArray();
         foreach (var task in tasks.Take(5)) content.Children.Add(TaskCard(rule, task));
         if (tasks.Length > 5)
         {
-            var more = new Expander { Header = $"Show {tasks.Length - 5} more tasks", HorizontalAlignment = HorizontalAlignment.Stretch };
+            var more = new Expander { Header = $"Show {tasks.Length - 5} more tasks", HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch };
             more.Expanding += (_, _) => more.Content ??= Stack(tasks.Skip(5).Select(task => TaskCard(rule, task)).ToArray());
             content.Children.Add(more);
         }
@@ -326,16 +366,45 @@ public sealed partial class MainWindow
         };
     }
 
+    private static string TriggerHint(string kind) => kind switch
+    {
+        "Device" => "When a specific device connects.",
+        "Network" => "When Windows joins a network profile.",
+        "Backup drive" => "When a drive returns and a manual review is due.",
+        "Markdown tasks" => "When a project reopens with unfinished tasks.",
+        _ => "When a folder opens in File Explorer."
+    };
+
+    private Grid ReminderChoices()
+    {
+        return RustyUi.Tiles(Kinds.Select(kind =>
+        {
+            var button = ActionButton(kind, () => OpenDraftAsync(default, kind));
+            button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.VerticalAlignment = VerticalAlignment.Stretch;
+            button.VerticalContentAlignment = VerticalAlignment.Top;
+            button.Padding = new(14);
+            button.Content = Stack(Heading(kind), Hint(TriggerHint(kind)));
+            AutomationProperties.SetName(button, $"New {kind} reminder. {TriggerHint(kind)}");
+            return button;
+        }), 216, 3);
+    }
+
     private Grid BookPage(bool alerts, TextBox search, out Action<JsonElement> render)
     {
         var list = new ListView();
         AutomationProperties.SetName(list, alerts ? "Active alerts" : "Saved reminders");
         var details = new ScrollViewer();
+        var panes = Inspector(list, details, .83);
+        var empty = new ScrollViewer { Visibility = Visibility.Collapsed };
+        var body = new Grid { Children = { panes, empty } };
         var filter = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch,
             ItemsSource = new[] { "All states", "Armed", "Alert", "Snoozed", "Dismissed" }, SelectedIndex = 0,
-            Visibility = ShowIf(!alerts) };
+            MinWidth = 0, Visibility = ShowIf(!alerts) };
         AutomationProperties.SetName(filter, "Filter by state");
         string prior = "";
+        string inspected = "";
+        ulong? inspectedId = null;
         JsonElement rules = default;
         var visible = new List<JsonElement>();
         JsonElement? Current() => list.SelectedIndex >= 0 && list.SelectedIndex < visible.Count ? visible[list.SelectedIndex] : null;
@@ -357,38 +426,57 @@ public sealed partial class MainWindow
                 string haystack = $"{Read(rule, "message")} {Read(rule, "name")} {Read(rule, "kind")} {Read(rule, "target")}";
                 if (!haystack.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
                 if (active == rule.GetProperty("id").GetUInt64()) next = list.Items.Count;
-                var name = Label(Read(rule, "message").ReplaceLineEndings(" "));
-                name.HorizontalAlignment = HorizontalAlignment.Stretch;
-                var item = Stack(name, Caption($"{Read(rule, "kind")} · {Read(rule, "status")}"));
-                item.Spacing = 3;
-                item.Margin = new Thickness(0, 6, 0, 6);
+                var name = RustyUi.Cell(Read(rule, "message").ReplaceLineEndings(" "));
+                name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                name.TextWrapping = TextWrapping.Wrap;
+                name.MaxLines = 2;
+                var status = RustyUi.Cell(Read(rule, "status"), muted: state != "alert");
+                status.TextAlignment = TextAlignment.Right;
+                var item = Stack(name, RustyUi.Cells((RustyUi.Cell(Read(rule, "kind"), muted: true), 1), (status, 1.74)));
+                item.Spacing = 4;
                 visible.Add(rule);
-                var row = new ListViewItem { Content = item, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+                var row = new ListViewItem { Content = item, Style = StyleFor("ResultItem") };
                 ContextMenu(row, () => RuleMenu(rule));
-                ToolTipService.SetToolTip(row, $"{Read(rule, "message")}\n{Read(rule, "condition")} · {Read(rule, "name")}");
+                string description = $"{Read(rule, "message")}\n{Read(rule, "condition")} · {Read(rule, "name")}\n{status.Text}";
+                AutomationProperties.SetName(row, description);
+                ToolTipService.SetToolTip(row, description);
                 list.Items.Add(row);
             }
-            if (list.Items.Count > 0) list.SelectedIndex = next;
+            panes.Visibility = ShowIf(visible.Count > 0);
+            empty.Visibility = ShowIf(visible.Count == 0);
+            if (visible.Count > 0)
+            {
+                empty.Content = null;
+                list.SelectedIndex = next;
+            }
             else
             {
-                var empty = query.Length > 0 || filter.SelectedIndex > 0;
-                var panel = Stack(Heading(empty ? "No matches" : alerts ? "All caught up" : "Remember on return"),
-                    Paragraph(empty ? "Try another word or change the state filter." : alerts ?
-                        "Your unhandled reminders will appear here. Snoozed reminders live in Reminders." :
-                        "The first check sets a baseline. Choose what should trigger a reminder on its next return."));
-                if (empty) panel.Children.Add(ActionButton("Clear filter", Clear));
+                inspected = "";
+                inspectedId = null;
+                details.Content = null;
+                bool filtered = query.Length > 0 || filter.SelectedIndex > 0;
+                var panel = Stack(RustyUi.Empty(alerts ? "\uEA8F" : "\uE8FD",
+                    filtered ? "No matches" : alerts ? "No active alerts" : "Choose a trigger",
+                    filtered ? "Try another search or clear the filter." : alerts ?
+                        "New alerts appear here. Check Reminders for snoozed or dismissed items." :
+                        "The first check sets a baseline. If the target is already present, it must leave and return."));
+                if (filtered) panel.Children.Add(ActionButton("Clear filter", Clear));
                 else if (alerts) panel.Children.Add(ActionButton("View reminders", () => { GoTo(0); return Task.CompletedTask; }));
-                else foreach (string kind in Kinds)
-                    panel.Children.Add(ActionButton(kind, () => OpenDraftAsync(default, kind)));
-                details.Content = Card(panel);
+                else panel.Children.Add(ReminderChoices());
+                empty.Content = panel;
             }
         }
         list.SelectionChanged += (_, _) =>
         {
             if (Current() is JsonElement row)
             {
+                string version = row.GetRawText();
+                if (inspected == version) return;
+                ulong id = row.GetProperty("id").GetUInt64();
+                inspected = version;
                 details.Content = Details(row);
-                details.ChangeView(null, 0, null, true);
+                if (id != inspectedId) details.ChangeView(null, 0, null, true);
+                inspectedId = id;
             }
         };
         list.DoubleTapped += async (_, _) =>
@@ -431,7 +519,8 @@ public sealed partial class MainWindow
         };
         var clear = IconButton("\uE711", "Clear search and filter");
         clear.Click += async (_, _) => await Clear();
-        return WithStatus(Split(Above(Stack(Row(new Grid(), search, clear), filter), list), details, 0.78), alerts);
+        var queryBox = Beside(search, clear);
+        return WithStatus(Above(alerts ? queryBox : RustyUi.Pair(queryBox, filter, 450, 2.45), body), alerts);
     }
 
     private void SetTarget(string value, JsonElement selection, bool consent)
@@ -441,8 +530,14 @@ public sealed partial class MainWindow
         changing = false;
         selectedTarget = selection;
         if (!Has(selection)) liveList.SelectedIndex = -1;
-        binding.Text = Has(selection) ? $"{Read(selection, "name")} · {Read(selection, "key")}" : "";
-        binding.Visibility = ShowIf(Has(selection));
+        binding.Text = !Has(selection) ? "" : Kind switch
+        {
+            "Network" => $"Profile ID · {Read(selection, "key")}",
+            "Device" => Read(selection, "name"),
+            "Backup drive" => $"{Read(selection, "name")}\n{Read(selection, "key")}",
+            _ => ""
+        };
+        binding.Visibility = ShowIf(binding.Text.Length > 0);
         allow.IsChecked = consent;
         allowedFolder = consent ? value : null;
     }
@@ -568,10 +663,12 @@ public sealed partial class MainWindow
         var inspectKind = hostIndex == 2 ? Inspecting : null;
         var status = SourceStatus(inspectKind, liveChecked);
         findTarget.IsEnabled = inspectKind != null;
+        findTarget.Visibility = ShowIf(inspectKind != null);
         if (status != null)
         {
             liveList.Items.Clear();
             liveTargets.Clear();
+            liveList.Visibility = Visibility.Collapsed;
             liveKey = "";
             liveStatus.Text = status;
             return;
@@ -588,18 +685,22 @@ public sealed partial class MainWindow
             string name = Read(item, "name"), id = Read(item, "key");
             if (!$"{name} {id}".Contains(findTarget.Text.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
             if (++matches > 80) continue;
-            var panel = Stack(Label(name), Caption(id));
-            panel.Spacing = 3;
-            var row = new ListViewItem { Content = panel, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-            ToolTipService.SetToolTip(row, $"{name}\n{id}");
-            ContextMenu(row, () => ChoiceMenu(item, () =>
+            var row = ContextRow(item, () =>
             {
                 SetTarget(Read(item, Kind == "Network" ? "name" : "key"), item, false);
                 dirty = true;
                 return Task.CompletedTask;
-            }));
+            });
             liveTargets.Add(item);
             liveList.Items.Add(row);
+        }
+        liveList.Visibility = ShowIf(matches > 0);
+        if (Has(selectedTarget))
+        {
+            // A poll or search must not count as a new choice and clear scan permission.
+            restoringTarget = true;
+            try { liveList.SelectedIndex = liveTargets.FindIndex(item => Read(item, "key") == Read(selectedTarget, "key")); }
+            finally { restoringTarget = false; }
         }
         liveStatus.Text = matches switch
         {
@@ -613,6 +714,11 @@ public sealed partial class MainWindow
     {
         foreach (string title in Kinds)
             triggerType.Items.Add(new ComboBoxItem { Content = title });
+        browse.VerticalAlignment = VerticalAlignment.Bottom;
+        target.TextWrapping = TextWrapping.Wrap;
+        target.MaxHeight = 112;
+        binding.IsTextSelectionEnabled = true;
+        AutomationProperties.SetName(allow, "Allow read-only Markdown scans in this folder");
         browse.Click += async (_, _) => await GuardAsync(async () =>
         {
             string originalKind = Kind;
@@ -659,21 +765,26 @@ public sealed partial class MainWindow
         findTarget.TextChanged += (_, _) => UpdateLive();
         liveList.SelectionChanged += (_, _) =>
         {
-            if (liveList.SelectedIndex < 0 || liveList.SelectedIndex >= liveTargets.Count) return;
+            if (restoringTarget || liveList.SelectedIndex < 0 || liveList.SelectedIndex >= liveTargets.Count) return;
             var choice = liveTargets[liveList.SelectedIndex];
             SetTarget(Read(choice, Kind == "Network" ? "name" : "key"), choice, false);
             dirty = true;
         };
-        var form = Stack(draftTitle, message, triggerType, target, browse, binding, guidance, days, allow,
-            Paragraph("Changing the target rearms this reminder. The first successful check is a baseline."),
-            Buttons(ActionButton("Save reminder", SaveDraftAsync, true), ActionButton("Discard", async () =>
+        var form = Card(Stack(RustyUi.Pair(draftTitle, triggerType, 348, .9), message, Beside(target, browse),
+            binding, guidance, days, allow,
+            Hint("Changing the target rearms this reminder. The first successful check is a baseline."),
+            RustyUi.Toolbar(ActionButton("Save reminder", SaveDraftAsync, true), ActionButton("Discard", async () =>
             {
                 if (!await CanDiscardAsync()) return;
                 ResetDraft(default);
                 GoTo(0);
-            })));
-        var contexts = Above(Stack(inspect, findTarget, liveChecked, liveStatus), liveList);
-        return WithStatus(Split(new ScrollViewer { Content = Card(form) }, contexts, 1.28));
+            }))));
+        var contexts = Card(Stack(inspect, findTarget, liveStatus, liveChecked, liveList));
+        form.VerticalAlignment = contexts.VerticalAlignment = VerticalAlignment.Top;
+        var page = new ScrollViewer { Content = RustyUi.Pair(form, contexts, 714, 1.24) };
+        liveList.MaxHeight = 336;
+        page.SizeChanged += (_, args) => liveList.MaxHeight = Math.Max(184, args.NewSize.Height - 224);
+        return WithStatus(page);
     }
 
     private void BuildPages()
@@ -685,7 +796,7 @@ public sealed partial class MainWindow
         var book = BookPage(false, find, out showBook);
         var alerts = BookPage(true, findAlert, out showAlerts);
         composer.Content = Composer();
-        StackPanel Tools() => Buttons(ActionButton("Refresh", RefreshAsync), ActionButton("New reminder", () => OpenDraftAsync(default), true));
+        Panel Tools() => RustyUi.Toolbar(ActionButton("Refresh", RefreshAsync), ActionButton("New reminder", () => OpenDraftAsync(default), true));
         AddPage("Reminders", "\uE8FD", book, PollAsync, Tools());
         AddPage("Alerts", "\uEA8F", alerts, PollAsync, Tools());
         AddPage("Compose", "\uE70F", composer, PollAsync, ActionButton("Refresh", RefreshAsync));
