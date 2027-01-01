@@ -22,11 +22,11 @@ public sealed partial class MainWindow
         signInButton.Visibility = ShowIf(!managed);
         if (managed)
         {
-            signInState.Text = "Windows manages startup for packaged apps. The portable preview setting is unavailable.";
+            signInState.Text = "Windows manages startup for packaged apps. Use Windows Startup settings to make changes.";
             return;
         }
         bool on = Test(value, "registered");
-        signInState.Text = $"{(on ? "Registered" : "Off")} · {Read(value, "name")}\n{Read(value, "launcher")}";
+        signInState.Text = $"{(on ? "Registered" : "Off")}\n{Read(value, "launcher")}";
         signInButton.Content = on ? "Turn off…" : "Enable…";
     }
 
@@ -55,8 +55,8 @@ public sealed partial class MainWindow
         if (settingSignIn || !Has(signIn) || Test(signIn, "managed")) return;
         bool current = Test(signIn, "registered");
         string detail = current
-            ? "Remove this preview’s sign-in entry for your Windows account. Reminders and the classic app stay unchanged."
-            : "Add this preview to the Run key for your Windows account. Windows can open it at sign-in and begin watching your saved reminders. Keep this copy in its current location.";
+            ? "Remove this copy’s sign-in entry for your Windows account. Reminders and the classic app stay unchanged."
+            : "Add Tomorrow to the Run key for your Windows account. Windows can open it at sign-in and begin watching your saved reminders. Keep this copy in its current location.";
         if (!await ConfirmAsync(current ? "Stop starting at sign-in?" : "Start Tomorrow at sign-in?",
             $"{detail}\n\n{Read(signIn, "name")}\n{Read(signIn, "launcher")}", current ? "Turn off" : "Enable")) return;
         settingSignIn = true;
@@ -79,7 +79,7 @@ public sealed partial class MainWindow
     {
         if (submitting || settingSignIn || hostClosing || hostDialog) return;
         if (!await ConfirmAsync("Reload reminders from disk?",
-            "Use the saved reminders and reviews in this preview’s data folder. Unsaved alert changes and the current draft will be discarded only if both files load successfully. Monitoring will restart with a fresh baseline.",
+            "Use saved reminders and reviews in Tomorrow’s data folder. Unsaved alert changes and the current draft will be discarded only if both files load successfully. Monitoring will restart with a fresh baseline.",
             "Reload")) return;
         submitting = true;
         composer.IsEnabled = false;
@@ -93,6 +93,18 @@ public sealed partial class MainWindow
             Notify("Saved reminders reloaded.", InfoBarSeverity.Success);
         }
         finally { composer.IsEnabled = true; submitting = false; }
+    }
+
+    private static Expander Reference(string title, params (string Label, string Description)[] entries)
+    {
+        var rows = Stack();
+        foreach (var (label, description) in entries)
+            rows.Children.Add(RustyUi.Pair(Hint(label), Paragraph(description), 394, .35));
+        return new Expander
+        {
+            Header = title, Content = rows,
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
     }
 
     private Grid SettingsPage()
@@ -109,7 +121,7 @@ public sealed partial class MainWindow
             var profile = await CallAsync(new { op = "profile" });
             var folder = await StorageFolder.GetFolderFromPathAsync(Read(profile, "path"));
             if (!await Launcher.LaunchFolderAsync(folder))
-                throw new InvalidOperationException("Windows could not open the preview data folder.");
+                throw new InvalidOperationException("Windows could not open Tomorrow’s data folder.");
         });
         retrySaves.Click += async (_, _) => await GuardAsync(async () =>
         {
@@ -122,20 +134,27 @@ public sealed partial class MainWindow
             }
             finally { retrySaves.IsEnabled = true; }
         });
-        var body = Stack(
-            Card(Stack(Heading("Start at sign-in"), signInState,
-                Paragraph("Off by default. This registers only the WinUI preview. Windows can still block startup for your account. Select Recheck after changing Windows settings."),
-                Buttons(signInButton, startup))),
-            Card(Stack(Heading("Monitoring and recovery"),
-                Paragraph("Minimize to keep watching. Closing stops all checks. Saved alerts reopen in Alerts, and snoozes resume without waiting for a new arrival. Backup and project snoozes also require the target to be present."),
-                Paragraph("Each needed Windows source is checked independently about every two seconds. The first successful check sets a baseline. Alerts restore the window, flash the taskbar and request the Windows notification sound."),
-                Paragraph("Rules, targets and alert history are local, readable JSON. Retry a failed save first. Reload to use an external edit instead. If reminders.json or reviews.json is damaged, restore a known-good copy while Tomorrow is closed."),
-                profilePath, Buttons(retrySaves, ActionButton("Reload saved reminders…", ReloadSavedAsync), openProfile))),
-            Card(Stack(Heading("Matching and privacy"),
-                Paragraph("Device rules use the Plug and Play instance ID. Explorer rules match an exact folder. A selected network uses its profile ID; a typed name alone is not proof of trust. No network probes are sent."),
-                Paragraph("Backup reminders match a volume ID. You perform the check; Tomorrow records only your confirmation. Markdown scans require folder-specific permission. They read up to 128 UTF-8 notes and retain up to 100 tasks in memory. Links, hidden entries and local ignore rules are respected."))),
-            Card(Stack(Heading("Keyboard and mouse"),
-                Paragraph("Ctrl+N   New reminder     ·     Ctrl+Enter   Save     ·     Ctrl+F   Search     ·     F5   Refresh\nCtrl+1–5   Switch pages     ·     Double-click or Enter   Edit     ·     Right-click   Actions"))));
+        var startupCard = Card(Stack(Heading("Start at sign-in"), signInState,
+            RustyUi.Toolbar(signInButton, startup),
+            Hint("Startup is off by default. Windows can still block it for your account. Select Recheck after changing Windows settings.")));
+        var recovery = Card(Stack(Heading("Local data and recovery"), profilePath,
+            RustyUi.Toolbar(retrySaves, openProfile, ActionButton("Reload saved reminders…", ReloadSavedAsync)),
+            Hint("Rules, targets and alert history are local, readable JSON. Retry a failed save first. Reload to use an external edit. Restore damaged reminders.json or reviews.json from a known-good copy while Tomorrow is closed.")));
+        var body = Stack(RustyUi.Pair(startupCard, recovery, 728),
+            Reference("How monitoring works",
+                ("While running", "Minimize to keep watching. Closing stops all checks. Each needed source is checked independently about every two seconds. The first successful check sets a baseline."),
+                ("Alerts", "An alert restores the window, flashes the taskbar and requests the Windows notification sound. Saved alerts reopen in Alerts."),
+                ("Snoozes", "Snoozed reminders resume without a new arrival. Backup and project reminders also require the target to be present.")),
+            Reference("Matching and privacy",
+                ("Devices", "Match the Plug and Play instance ID, not the display name."),
+                ("Folders", "Match the exact folder in File Explorer, not a child folder."),
+                ("Networks", "A selected network uses its profile ID. A typed name alone is not proof of trust. No network probes are sent."),
+                ("Backups", "Match the volume ID. You check the backup; Tomorrow records only your confirmation."),
+                ("Markdown tasks", "With folder-specific permission, read up to 128 UTF-8 notes and retain up to 100 tasks in memory. Links, hidden entries and local ignore rules are respected.")),
+            Reference("Keyboard and mouse",
+                ("Ctrl+N", "New reminder"), ("Ctrl+Enter", "Save the draft"), ("Ctrl+F", "Search"),
+                ("F5", "Refresh"), ("Ctrl+1–5", "Switch pages"), ("Double-click or Enter", "Edit a reminder or use a live context"),
+                ("Right-click", "Show actions"), ("Delete", "Review deletion of the selected reminder")));
         return WithStatus(new ScrollViewer { Content = body });
     }
 }

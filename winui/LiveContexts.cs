@@ -10,8 +10,24 @@ public sealed partial class MainWindow
 {
     private readonly ToggleSwitch inspectNow = new() { Header = "Inspect selected source", OffContent = "Off", OnContent = "On" };
     private readonly ComboBox contextKind = new() { Header = "Windows context", ItemsSource = Kinds,
-        SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+        SelectedIndex = 0, MinWidth = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBox contextQuery = new() { Header = "Filter by name, path or ID", IsEnabled = false };
+
+    private ListViewItem ContextRow(JsonElement choice, Func<Task> use)
+    {
+        string name = Read(choice, "name"), key = Read(choice, "key");
+        var label = RustyUi.Cell(name);
+        label.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        var panel = Stack(label);
+        panel.Spacing = 3;
+        if (key != name) panel.Children.Add(RustyUi.Cell(key, muted: true));
+        var row = new ListViewItem { Content = panel, Style = StyleFor("ResultItem") };
+        string description = key == name ? name : $"{name}\n{key}";
+        ToolTipService.SetToolTip(row, description);
+        AutomationProperties.SetName(row, description);
+        ContextMenu(row, () => ChoiceMenu(choice, use));
+        return row;
+    }
 
     private MenuFlyout ChoiceMenu(JsonElement choice, Func<Task> use)
     {
@@ -38,8 +54,15 @@ public sealed partial class MainWindow
 
     private Grid LivePage()
     {
-        var status = Paragraph("Turn on inspection to see this source. Unselected contexts stay in memory.");
-        var checkedLabel = Caption("");
+        var status = Hint("");
+        var checkedLabel = RustyUi.Cell("", numeric: true, muted: true);
+        var name = Heading("");
+        name.TextWrapping = TextWrapping.Wrap;
+        name.TextTrimming = TextTrimming.None;
+        name.IsTextSelectionEnabled = true;
+        var identityText = Paragraph("");
+        identityText.IsTextSelectionEnabled = true;
+        var trigger = Hint("");
         var list = new ListView();
         AutomationProperties.SetName(list, "Live Windows contexts");
         var records = new List<JsonElement>();
@@ -50,9 +73,22 @@ public sealed partial class MainWindow
         var use = ActionButton("Use for reminder", Choose, true);
         var copy = ActionButton("Copy identity", () => Current() is { } item
             ? CopyText(Read(item, "key"), "Copied the identity.") : Task.CompletedTask);
-        var actions = Buttons(use, copy);
-        actions.Visibility = Visibility.Collapsed;
-        list.SelectionChanged += (_, _) => actions.Visibility = ShowIf(Current() is not null);
+        var detail = Card(Stack(name, trigger, RustyUi.Toolbar(use, copy), identityText));
+        var viewer = new ScrollViewer { Content = detail };
+        var panes = Inspector(list, viewer, 1.24);
+        panes.Visibility = Visibility.Collapsed;
+        var empty = new ScrollViewer();
+        var body = new Grid { Children = { panes, empty } };
+        list.SelectionChanged += (_, _) =>
+        {
+            detail.Visibility = ShowIf(Current() is not null);
+            if (Current() is not { } item || Inspecting is not { } source) return;
+            name.Text = Read(item, "name");
+            trigger.Text = TriggerHint(source);
+            identityText.Text = Read(item, "key");
+            identityText.Visibility = ShowIf(identityText.Text != name.Text);
+            viewer.ChangeView(null, 0, null, true);
+        };
         list.DoubleTapped += async (_, _) => await GuardAsync(Choose);
         list.PreviewKeyDown += async (_, args) =>
         {
@@ -60,6 +96,19 @@ public sealed partial class MainWindow
             args.Handled = true;
             await GuardAsync(Choose);
         };
+        void ShowEmpty(string title, string description, bool filtered = false)
+        {
+            panes.Visibility = status.Visibility = Visibility.Collapsed;
+            var panel = Stack(RustyUi.Empty("\uE9D9", title, description));
+            if (filtered) panel.Children.Add(ActionButton("Clear filter", () =>
+            {
+                contextQuery.Text = "";
+                contextQuery.Focus(FocusState.Keyboard);
+                return Task.CompletedTask;
+            }));
+            empty.Content = panel;
+            empty.Visibility = Visibility.Visible;
+        }
         void Refresh()
         {
             string? source = hostIndex == 3 ? Inspecting : null;
@@ -72,10 +121,9 @@ public sealed partial class MainWindow
             string? selected = Current() is { } current ? Read(current, "key") : null;
             list.Items.Clear();
             records.Clear();
-            actions.Visibility = Visibility.Collapsed;
             if (explanation is not null || source is null)
             {
-                status.Text = explanation ?? "";
+                ShowEmpty(source is null ? "Inspection is off" : $"{source} inspection", explanation ?? "");
                 return;
             }
             int total = 0;
@@ -84,25 +132,30 @@ public sealed partial class MainWindow
                 string name = Read(item, "name"), identity = Read(item, "key");
                 if (!$"{name} {identity}".Contains(contextQuery.Text.Trim(), StringComparison.CurrentCultureIgnoreCase)) continue;
                 if (++total > 200) continue;
-                var panel = Stack(Label(name), Caption(identity));
-                panel.Spacing = 3;
-                var row = new ListViewItem { Content = panel, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-                ToolTipService.SetToolTip(row, $"{name}\n{identity}");
-                ContextMenu(row, () => ChoiceMenu(item, () => ComposeFromContext(source, item)));
+                var row = ContextRow(item, () => ComposeFromContext(source, item));
                 records.Add(item);
                 list.Items.Add(row);
                 if (selected == identity) row.IsSelected = true;
             }
-            if (total > 0 && list.SelectedIndex < 0) list.SelectedIndex = 0;
-            status.Text = total switch
+            if (total == 0)
             {
-                0 when contextQuery.Text.Trim().Length > 0 => "No matching targets.",
-                0 when source == "Backup drive" => "Connect a removable or USB disk with a drive letter and volume ID.",
-                0 when source == "Markdown tasks" => "Open a local project folder in Explorer, or browse in Compose.",
-                0 => "Nothing present right now.",
-                > 200 => $"Showing 200 of {total}. Type to narrow the list.",
-                _ => $"{total} available. Pick a context to draft a reminder for its next arrival."
-            };
+                bool filtered = contextQuery.Text.Trim().Length > 0;
+                ShowEmpty(filtered ? "No matching targets" : "Nothing present right now",
+                    filtered ? "Try another name, path or ID." : source switch
+                    {
+                        "Backup drive" => "Connect a removable or USB disk with a drive letter and volume ID.",
+                        "Markdown tasks" => "Open a local project folder in Explorer, or browse in Compose.",
+                        "Folder" => "Open the folder in File Explorer, or browse in Compose.",
+                        "Network" => "Join the network you want to use for this reminder.",
+                        _ => "Connect the device, then refresh."
+                    }, filtered);
+                return;
+            }
+            panes.Visibility = status.Visibility = Visibility.Visible;
+            empty.Visibility = Visibility.Collapsed;
+            empty.Content = null;
+            if (list.SelectedIndex < 0) list.SelectedIndex = 0;
+            status.Text = total > 200 ? $"Showing 200 of {total}. Filter to narrow the list." : $"{total} available";
         }
         showLive = Refresh;
         contextQuery.TextChanged += (_, _) => Refresh();
@@ -117,6 +170,7 @@ public sealed partial class MainWindow
             Refresh();
             await GuardAsync(PollAsync);
         };
-        return WithStatus(Above(Stack(Split(contextKind, inspectNow, 1.5), contextQuery, checkedLabel, status, actions), list));
+        var controls = RustyUi.Pair(Beside(contextKind, inspectNow), contextQuery, 596, 1.3);
+        return WithStatus(Above(Stack(controls, Beside(status, checkedLabel)), body));
     }
 }

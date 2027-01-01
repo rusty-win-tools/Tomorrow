@@ -1,5 +1,10 @@
 <p align="center"><img src="docs/images/banner.svg" width="100%" alt="Rusty Tomorrow: Remember tasks when a device, network or project returns"></p>
 <h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Rusty Tomorrow</h1>
+<p align="center">
+  <a href="https://github.com/rusty-win-tools/Tomorrow/actions/workflows/windows.yml"><img src="https://github.com/rusty-win-tools/Tomorrow/actions/workflows/windows.yml/badge.svg?branch=main" alt="Windows CI and release"></a>
+  <a href="https://github.com/rusty-win-tools/Tomorrow/actions/workflows/security.yml"><img src="https://github.com/rusty-win-tools/Tomorrow/actions/workflows/security.yml/badge.svg?branch=main" alt="Repository security"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
 <p align="center"><a href="#windows-downloads">Install</a> &middot; <a href="#set-a-reminder">Set a reminder</a> &middot; <a href="#startup-and-privacy">Privacy</a> &middot; <a href="#build">Build</a> &middot; <a href="https://github.com/rusty-win-tools/Tomorrow/blob/main/docs/images/icon.ico?raw=true">Windows icon</a></p>
 
 Tomorrow shows a local reminder when a device arrives, a project folder opens in File Explorer, or Windows connects to a network. It can also remind you to check an external backup or show unfinished tasks from a project you choose. These are **state transitions**, not scheduled alarms.
@@ -14,12 +19,12 @@ Choose the download that matches **Settings > System > About > System type**. No
 | Windows on Arm (ARM64) | [Install ARM64](https://github.com/rusty-win-tools/Tomorrow/releases/latest/download/Tomorrow-windows-arm64.msi) | [ARM64 ZIP](https://github.com/rusty-win-tools/Tomorrow/releases/latest/download/Tomorrow-windows-arm64.zip) |
 
 - **Installer:** Close the app before updating. Run the MSI, then open **Rusty Tomorrow** from Start. It installs for your account only. Uninstall in **Settings > Apps** without removing your data or portable copies.
-- **Portable:** Extract the ZIP to a folder and run `Tomorrow.exe`. No setup is required.
+- **Portable:** Extract the **entire ZIP** into a new folder and run `Tomorrow.exe`. Keep `rusty-tomorrow-engine.exe`, the runtime, resources and subfolders together.
 
-The [latest release](https://github.com/rusty-win-tools/Tomorrow/releases/latest) includes standalone executables and checksums.
-To verify an MSI, ZIP or EXE, open PowerShell in your download folder and run
-`Get-FileHash .\Tomorrow-windows-x64.msi -Algorithm SHA256`, replacing the filename with yours.
-Compare the hash with the entry for that filename in `SHA256SUMS.txt` from the same release.
+Both formats contain the WinUI 3 app, its local Rust engine, .NET and the Windows App SDK.
+`Tomorrow.exe` alone is not a portable copy. To check the download in PowerShell, run
+`Get-FileHash .\Tomorrow-windows-x64.msi -Algorithm SHA256`, replacing the filename with your MSI or ZIP.
+Compare the hash with the entry in [SHA256SUMS.txt](https://github.com/rusty-win-tools/Tomorrow/releases/latest/download/SHA256SUMS.txt) from the same release.
 
 ## Set a reminder
 
@@ -68,7 +73,7 @@ Only armed ordinary rules, unpaused reviews and the currently inspected source a
 - **Microsoft Store (MSIX):** Tomorrow uses the Windows startup task for this package, not the Run registry key. Turn it off in Tomorrow or use **Windows Settings → Apps → Startup**. If you turn it off in Windows or Task Manager, only you can re-enable it there. Select **Recheck** in Tomorrow after changing it in Windows. A policy-controlled setting is read-only.
 - **Portable:** Confirmation adds a quoted `--startup` command for this executable under your `Software\Microsoft\Windows\CurrentVersion\Run` key as `Rusty Tomorrow`. Turn it off before moving or deleting the executable. Tomorrow refuses to replace or remove another command with the same name. Windows policy or Startup Apps settings can prevent launch.
 
-Plaintext data stays under `%LOCALAPPDATA%\Tomorrow`. Ordinary rules keep the original `reminders.json` format. Backup and Markdown rules, selected identities, verification dates and alert states use `reviews.json`; older builds ignore this separate file, so switching back does not erase these reviews. Create a new reminder to switch between ordinary rules and reviews. Writes are staged locally. Malformed data or a detected external change blocks replacement; check the files and restart.
+Plaintext data stays under `%LOCALAPPDATA%\Rusty\Tomorrow.WinUI`. Ordinary rules keep the original `reminders.json` format. Backup and Markdown rules, selected identities, verification dates and alert states use `reviews.json`; older builds ignore this separate file, so switching back does not erase these reviews. Create a new reminder to switch between ordinary rules and reviews. Writes are staged locally. Malformed data or a detected external change blocks replacement; check the files and restart.
 
 Tomorrow keeps unselected live lists, discovered note locations and task previews only in memory. If you choose to copy a location or open a note, Windows clipboard history or Notepad may retain it according to your settings. Markdown discovery is opt-in and local. Tomorrow does not send the data to a cloud service or use telemetry, accounts, Windows Task Scheduler or a background service.
 
@@ -82,22 +87,27 @@ Press **Ctrl+Alt+J** again to pick up at the next step. A step changes the view;
 it never automatically runs a command. Up to 24 worksets are stored locally in
 `worksets.txt` alongside appearance settings.
 
-## WinUI 3 preview
+## WinUI 3 and local builds
 
-The optional WinUI 3 interface uses a local Rust engine. It stores its own settings
-and Worksets under `%LOCALAPPDATA%\Rusty\Tomorrow.WinUI`. The release downloads
-still use the original interface; some features and shortcuts differ.
+The Windows downloads use WinUI 3 and a local Rust engine. Settings and
+Worksets live in `%LOCALAPPDATA%\Rusty\Tomorrow.WinUI`, separate from the classic app.
 
-From the repository root, with the .NET 10 SDK, Windows App Runtime 2, stable Rust
+For a framework-dependent build, use the .NET 10 SDK, Windows App Runtime 2, stable Rust
 for MSVC, Visual C++ tools and the Windows SDK:
 
 ```powershell
-dotnet build .\winui\RustyTomorrow.csproj -c Release -r win-x64
+dotnet build .\winui\RustyTomorrow.csproj -c Release -r win-x64 -p:Platform=x64
 cargo test --locked --release --manifest-path .\winui\engine\Cargo.toml
 ```
 
-Open `RustyTomorrow.exe` in the build output. Keep `rusty-tomorrow-engine.exe` and
+Open `Tomorrow.exe` in the build output. Keep `rusty-tomorrow-engine.exe` and
 the other output files beside it. Press **Ctrl+Alt+J** for Worksets and help.
+
+For a self-contained build, run `.\release.ps1` from the repository root.
+It checks the Rust engine, publishes the WinUI project and verifies the ZIP
+under `dist`. The root Cargo project also contains the classic interface.
+GitHub Actions builds x64 and ARM64, checks the installers against the ZIPs,
+and publishes both formats and checksums only for the PR merge at the tip of `main`.
 
 ## Build
 
@@ -113,7 +123,7 @@ The release script supports x64 and ARM64 (`-Architecture arm64` with the corres
 
 ### Build the Windows installer
 
-From the repository root in PowerShell 7.3 or later, with the .NET 8 SDK or newer:
+From the repository root in PowerShell 7.3 or later, with the .NET 10 SDK:
 
 ```powershell
 .\release.ps1 -Architecture x64
@@ -121,5 +131,5 @@ From the repository root in PowerShell 7.3 or later, with the .NET 8 SDK or newe
 ```
 
 Use `arm64` in both commands for Windows on Arm. The installer script restores WiX 5.0.2
-in a temporary folder and checks the packaged executable against the ZIP before writing
+in a temporary folder and checks every installed file against the ZIP before writing
 the MSI to `dist`.

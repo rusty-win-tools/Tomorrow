@@ -269,7 +269,7 @@ impl Session {
             .open(dir.join("watch.lock"))
             .context("Close any other Tomorrow preview first")?;
         let (store, book) = Store::open(dir).context(
-            "Cannot load reminders. Nothing was overwritten. Check the preview data and restart.",
+            "Cannot load reminders. Nothing was overwritten. Check the Tomorrow data and restart.",
         )?;
         Ok(Self {
             _lock: lock,
